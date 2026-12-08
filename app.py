@@ -1,0 +1,2622 @@
+import hashlib
+import html
+import os
+import sqlite3
+from datetime import datetime, date
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
+
+try:
+    import psycopg2
+    import psycopg2.extras
+    HAS_PSYCOPG2 = True
+except ImportError:
+    HAS_PSYCOPG2 = False
+
+st.set_page_config(page_title="Feuerwehr Verwaltung", page_icon="🚒", layout="wide")
+
+DB_FILE = "kleiderkammer.db"
+RESET_START_PW = "start123"
+
+_sig_comp = components.declare_component(
+    "sig_pad",
+    path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "sig_component"),
+)
+
+
+def get_database_url() -> str:
+    try:
+        if "DATABASE_URL" in st.secrets and str(st.secrets["DATABASE_URL"]).strip():
+            return str(st.secrets["DATABASE_URL"]).strip()
+    except Exception:
+        pass
+    return os.environ.get("DATABASE_URL", "").strip()
+
+
+def is_postgres() -> bool:
+    return bool(get_database_url())
+
+
+class PgCursorWrapper:
+    """Wandelt ?-Platzhalter und lastrowid-Abfragen transparent auf PostgreSQL um."""
+
+    def __init__(self, cur):
+        self._cur = cur
+        self.lastrowid = None
+
+    def _adapt_sql(self, sql: str) -> str:
+        adapted = sql.replace("?", "%s")
+        stripped = adapted.lstrip()
+        upper = adapted.upper()
+        if (
+            stripped.upper().startswith("INSERT ")
+            and "RETURNING" not in upper
+            and not stripped.upper().startswith("INSERT INTO MARKE_KATEGORIEN")
+            and not stripped.upper().startswith("INSERT INTO SOLL_AUSSTATTUNG")
+        ):
+            adapted = adapted.rstrip().rstrip(";") + " RETURNING id"
+        return adapted
+
+    def execute(self, sql: str, params=None):
+        self.lastrowid = None
+        adapted = self._adapt_sql(sql)
+        has_returning = "RETURNING" in adapted.upper()
+        if params is not None:
+            self._cur.execute(adapted, params)
+        else:
+            self._cur.execute(adapted)
+        if has_returning:
+            try:
+                row = self._cur.fetchone()
+                if row and len(row) > 0:
+                    self.lastrowid = row[0]
+            except Exception:
+                self.lastrowid = None
+        return self
+
+    def executemany(self, sql: str, seq_of_params):
+        adapted = sql.replace("?", "%s")
+        self._cur.executemany(adapted, seq_of_params)
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+    @property
+    def description(self):
+        return self._cur.description
+
+
+class PgConnWrapper:
+    def __init__(self, pg_conn):
+        self._conn = pg_conn
+
+    def cursor(self):
+        return PgCursorWrapper(self._conn.cursor())
+
+    def execute(self, sql: str, params=None):
+        cur = self.cursor()
+        return cur.execute(sql, params)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        return self._conn.close()
+
+
+def get_conn():
+    db_url = get_database_url()
+    if db_url:
+        if not HAS_PSYCOPG2:
+            raise RuntimeError("psycopg2-binary ist nicht installiert. Bitte 'pip install -r requirements.txt' ausführen.")
+        conn = psycopg2.connect(db_url)
+        return PgConnWrapper(conn)
+    return sqlite3.connect(DB_FILE, check_same_thread=False)
+
+
+def read_df(sql: str, conn, params=None) -> pd.DataFrame:
+    if isinstance(conn, PgConnWrapper):
+        pg_sql = sql.replace("?", "%s")
+        with conn._conn.cursor() as cur:
+            if params is not None:
+                cur.execute(pg_sql, params)
+            else:
+                cur.execute(pg_sql)
+            cols = [desc[0] for desc in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        return pd.DataFrame(rows, columns=cols)
+    if params is not None:
+        return pd.read_sql_query(sql, conn, params=params)
+    return pd.read_sql_query(sql, conn)
+
+
+def fmt_datum(d_val):
+    if not d_val:
+        return "–"
+    s = str(d_val)[:10]
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").strftime("%d.%m.%Y")
+    except ValueError:
+        return s
+
+
+def hash_password(password: str, salt_hex: str = None) -> tuple[str, str]:
+    if not salt_hex:
+        salt_hex = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        120_000,
+    )
+    return dk.hex(), salt_hex
+
+
+def verify_password(password: str, pw_hash: str, salt_hex: str) -> bool:
+    check_hash, _ = hash_password(password, salt_hex)
+    return check_hash == pw_hash
+
+
+def init_db():
+    conn = get_conn()
+    c = conn.cursor()
+
+    if is_postgres():
+        pk = "SERIAL PRIMARY KEY"
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS kategorien (
+                id {pk},
+                name TEXT NOT NULL UNIQUE
+            )
+        """)
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS marken (
+                id {pk},
+                name TEXT NOT NULL UNIQUE
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS marke_kategorien (
+                marke_id INTEGER NOT NULL,
+                kategorie_id INTEGER NOT NULL,
+                PRIMARY KEY (marke_id, kategorie_id),
+                FOREIGN KEY(marke_id) REFERENCES marken(id) ON DELETE CASCADE,
+                FOREIGN KEY(kategorie_id) REFERENCES kategorien(id) ON DELETE CASCADE
+            )
+        """)
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS sorten (
+                id {pk},
+                kategorie_id INTEGER NOT NULL,
+                marke_id INTEGER,
+                name TEXT NOT NULL,
+                UNIQUE(kategorie_id, marke_id, name),
+                FOREIGN KEY(kategorie_id) REFERENCES kategorien(id),
+                FOREIGN KEY(marke_id) REFERENCES marken(id)
+            )
+        """)
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS lager (
+                id {pk},
+                kategorie TEXT NOT NULL,
+                marke TEXT DEFAULT '-',
+                sorte TEXT NOT NULL,
+                groesse TEXT NOT NULL,
+                bestand INTEGER DEFAULT 0,
+                mindestbestand INTEGER DEFAULT 1,
+                UNIQUE(kategorie, marke, sorte, groesse)
+            )
+        """)
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS kameraden (
+                id {pk},
+                name TEXT NOT NULL,
+                spindnummer TEXT DEFAULT '',
+                telefonnummer TEXT DEFAULT '',
+                ist_agt INTEGER DEFAULT 0,
+                notiz TEXT DEFAULT ''
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS soll_ausstattung (
+                kategorie_name TEXT PRIMARY KEY,
+                soll_anzahl INTEGER DEFAULT 1
+            )
+        """)
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS ausgaben (
+                id {pk},
+                kamerad_id INTEGER,
+                lager_id INTEGER,
+                menge INTEGER DEFAULT 1,
+                ausgegeben_am TEXT,
+                ausgegeben_von TEXT DEFAULT '',
+                unterschrift_data TEXT DEFAULT '',
+                zurueckgenommen_am TEXT,
+                zurueckgenommen_von TEXT DEFAULT ''
+            )
+        """)
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS bestellliste (
+                id {pk},
+                kategorie TEXT NOT NULL,
+                marke TEXT DEFAULT '-',
+                sorte TEXT NOT NULL,
+                groesse TEXT NOT NULL,
+                auto_menge INTEGER DEFAULT 0,
+                manuell_menge INTEGER DEFAULT 0,
+                bestellt_menge INTEGER DEFAULT 0,
+                menge INTEGER DEFAULT 1,
+                grund TEXT DEFAULT '',
+                vermerk TEXT DEFAULT '',
+                UNIQUE(kategorie, marke, sorte, groesse)
+            )
+        """)
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS bestell_hinweise (
+                id {pk},
+                bestell_id INTEGER NOT NULL,
+                anzahl INTEGER DEFAULT 1,
+                hinweis TEXT NOT NULL,
+                FOREIGN KEY(bestell_id) REFERENCES bestellliste(id) ON DELETE CASCADE
+            )
+        """)
+        c.execute(f"""
+            CREATE TABLE IF NOT EXISTS benutzer (
+                id {pk},
+                username TEXT NOT NULL UNIQUE,
+                anzeigename TEXT NOT NULL,
+                pw_hash TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                ist_admin INTEGER DEFAULT 0,
+                aktiv INTEGER DEFAULT 1,
+                pw_muss_geaendert_werden INTEGER DEFAULT 0,
+                perm_kameraden TEXT DEFAULT 'edit',
+                perm_lager TEXT DEFAULT 'view',
+                perm_einbuchen TEXT DEFAULT 'none',
+                perm_stammdaten TEXT DEFAULT 'none',
+                perm_bestellliste TEXT DEFAULT 'view'
+            )
+        """)
+    else:
+        # SQLite lokaler Fallback
+        c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='lager'")
+        if c.fetchone():
+            cols = [info[1] for info in c.execute("PRAGMA table_info(lager)").fetchall()]
+            if "marke" not in cols or "sorte" not in cols:
+                for tbl in [
+                    "bewegungen",
+                    "artikel_stuecke",
+                    "ausgaben",
+                    "bestell_hinweise",
+                    "bestellliste",
+                    "lager",
+                    "sorten",
+                    "marke_kategorien",
+                    "marken",
+                    "kategorien",
+                ]:
+                    c.execute(f"DROP TABLE IF EXISTS {tbl}")
+
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS kategorien (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS marken (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS marke_kategorien (
+                marke_id INTEGER NOT NULL,
+                kategorie_id INTEGER NOT NULL,
+                PRIMARY KEY (marke_id, kategorie_id),
+                FOREIGN KEY(marke_id) REFERENCES marken(id) ON DELETE CASCADE,
+                FOREIGN KEY(kategorie_id) REFERENCES kategorien(id) ON DELETE CASCADE
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS sorten (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kategorie_id INTEGER NOT NULL,
+                marke_id INTEGER,
+                name TEXT NOT NULL,
+                UNIQUE(kategorie_id, marke_id, name),
+                FOREIGN KEY(kategorie_id) REFERENCES kategorien(id),
+                FOREIGN KEY(marke_id) REFERENCES marken(id)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS lager (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kategorie TEXT NOT NULL,
+                marke TEXT DEFAULT '-',
+                sorte TEXT NOT NULL,
+                groesse TEXT NOT NULL,
+                bestand INTEGER DEFAULT 0,
+                mindestbestand INTEGER DEFAULT 1,
+                UNIQUE(kategorie, marke, sorte, groesse)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS kameraden (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                spindnummer TEXT DEFAULT '',
+                telefonnummer TEXT DEFAULT '',
+                ist_agt INTEGER DEFAULT 0,
+                notiz TEXT DEFAULT ''
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS soll_ausstattung (
+                kategorie_name TEXT PRIMARY KEY,
+                soll_anzahl INTEGER DEFAULT 1
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS ausgaben (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kamerad_id INTEGER,
+                lager_id INTEGER,
+                menge INTEGER DEFAULT 1,
+                ausgegeben_am TEXT,
+                ausgegeben_von TEXT DEFAULT '',
+                unterschrift_data TEXT DEFAULT '',
+                zurueckgenommen_am TEXT,
+                zurueckgenommen_von TEXT DEFAULT ''
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS bestellliste (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kategorie TEXT NOT NULL,
+                marke TEXT DEFAULT '-',
+                sorte TEXT NOT NULL,
+                groesse TEXT NOT NULL,
+                auto_menge INTEGER DEFAULT 0,
+                manuell_menge INTEGER DEFAULT 0,
+                bestellt_menge INTEGER DEFAULT 0,
+                menge INTEGER DEFAULT 1,
+                grund TEXT DEFAULT '',
+                vermerk TEXT DEFAULT '',
+                UNIQUE(kategorie, marke, sorte, groesse)
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS bestell_hinweise (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bestell_id INTEGER NOT NULL,
+                anzahl INTEGER DEFAULT 1,
+                hinweis TEXT NOT NULL,
+                FOREIGN KEY(bestell_id) REFERENCES bestellliste(id) ON DELETE CASCADE
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS benutzer (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                anzeigename TEXT NOT NULL,
+                pw_hash TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                ist_admin INTEGER DEFAULT 0,
+                aktiv INTEGER DEFAULT 1,
+                pw_muss_geaendert_werden INTEGER DEFAULT 0,
+                perm_kameraden TEXT DEFAULT 'edit',
+                perm_lager TEXT DEFAULT 'view',
+                perm_einbuchen TEXT DEFAULT 'none',
+                perm_stammdaten TEXT DEFAULT 'none',
+                perm_bestellliste TEXT DEFAULT 'view'
+            )
+        """)
+
+    user_count = c.execute("SELECT COUNT(*) FROM benutzer").fetchone()[0]
+    if user_count == 0:
+        pw_h, salt_h = hash_password("admin123")
+        c.execute(
+            """
+            INSERT INTO benutzer (
+                username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
+                perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste
+            ) VALUES (?, ?, ?, ?, 1, 1, 1, 'edit', 'edit', 'edit', 'edit', 'edit')
+        """,
+            ("admin", "Administrator", pw_h, salt_h),
+        )
+
+    c.execute("""
+        INSERT INTO marke_kategorien (marke_id, kategorie_id)
+        SELECT DISTINCT marke_id, kategorie_id FROM sorten WHERE marke_id IS NOT NULL
+        ON CONFLICT DO NOTHING
+    """)
+    c.execute("""
+        INSERT INTO marke_kategorien (marke_id, kategorie_id)
+        SELECT DISTINCT m.id, k.id
+        FROM lager l
+        JOIN marken m ON l.marke = m.name
+        JOIN kategorien k ON l.kategorie = k.name
+        ON CONFLICT DO NOTHING
+    """)
+
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+def aktualisiere_bestell_summen(conn, bestell_id):
+    c = conn.cursor()
+    row = c.execute(
+        "SELECT auto_menge, manuell_menge, bestellt_menge FROM bestellliste WHERE id = ?",
+        (bestell_id,),
+    ).fetchone()
+    if not row:
+        return
+    auto_m = int(row[0] or 0)
+    man_m = int(row[1] or 0)
+    best_m = int(row[2] or 0)
+    gesamt = auto_m + man_m
+
+    if gesamt <= 0:
+        c.execute("DELETE FROM bestell_hinweise WHERE bestell_id = ?", (bestell_id,))
+        c.execute("DELETE FROM bestellliste WHERE id = ?", (bestell_id,))
+        return
+
+    if best_m > gesamt:
+        best_m = gesamt
+
+    hinweise = c.execute(
+        "SELECT anzahl, hinweis FROM bestell_hinweise WHERE bestell_id = ? ORDER BY id",
+        (bestell_id,),
+    ).fetchall()
+    vm_text = " | ".join([f"{int(a)}x: {h}" for a, h in hinweise])
+
+    c.execute(
+        "UPDATE bestellliste SET menge = ?, bestellt_menge = ?, vermerk = ? WHERE id = ?",
+        (gesamt, best_m, vm_text, bestell_id),
+    )
+
+
+def pruefe_mindestbestand_fuer_lager(conn, lager_id, notify=True):
+    c = conn.cursor()
+    row = c.execute(
+        "SELECT kategorie, marke, sorte, groesse, bestand, mindestbestand FROM lager WHERE id = ?",
+        (lager_id,),
+    ).fetchone()
+    if not row:
+        return
+
+    kat, mrk, srt, gr, bestand, min_b = row
+    mrk = mrk or "-"
+    bestand = int(bestand or 0)
+    min_b = int(min_b or 0)
+    mrk_label = f"{mrk} " if mrk != "-" else ""
+    auto_fehlmenge = max(0, min_b - bestand)
+
+    existing = c.execute(
+        "SELECT id, manuell_menge, bestellt_menge FROM bestellliste WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
+        (kat, mrk, srt, gr),
+    ).fetchone()
+
+    if auto_fehlmenge > 0:
+        grund = f"Mindestbestand ({min_b}) unterschritten (Aktuell: {bestand})"
+        if existing:
+            b_id = int(existing[0])
+            man_m = int(existing[1] or 0)
+            if man_m > 0:
+                grund += f" + {man_m}x manuell"
+            c.execute(
+                "UPDATE bestellliste SET auto_menge = ?, grund = ? WHERE id = ?",
+                (auto_fehlmenge, grund, b_id),
+            )
+            aktualisiere_bestell_summen(conn, b_id)
+        else:
+            c.execute(
+                """
+                INSERT INTO bestellliste (kategorie, marke, sorte, groesse, auto_menge, manuell_menge, bestellt_menge, menge, grund, vermerk)
+                VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, '')
+            """,
+                (kat, mrk, srt, gr, auto_fehlmenge, auto_fehlmenge, grund),
+            )
+        if notify:
+            st.toast(
+                f"⚠️ Auf Bestellliste: {mrk_label}{srt} (Gr. {gr}) – {auto_fehlmenge}x unter Mindestbestand"
+            )
+    else:
+        if existing:
+            b_id = int(existing[0])
+            man_m = int(existing[1] or 0)
+            if man_m > 0:
+                c.execute(
+                    "UPDATE bestellliste SET auto_menge = 0, grund = ? WHERE id = ?",
+                    (f"Manuell ergänzt ({man_m}x)", b_id),
+                )
+                aktualisiere_bestell_summen(conn, b_id)
+            else:
+                c.execute("DELETE FROM bestell_hinweise WHERE bestell_id = ?", (b_id,))
+                c.execute("DELETE FROM bestellliste WHERE id = ?", (b_id,))
+
+
+def pruefe_alle_mindestbestaende(conn=None):
+    close_conn = False
+    if conn is None:
+        conn = get_conn()
+        close_conn = True
+
+    rows = conn.execute("SELECT id FROM lager").fetchall()
+    for (lager_id,) in rows:
+        pruefe_mindestbestand_fuer_lager(conn, int(lager_id), notify=False)
+
+    conn.commit()
+    if close_conn:
+        conn.close()
+
+
+def sammelausgabe_durchfuehren(conn, kam_id, items, ausgeber_name="", unterschrift_data=""):
+    geaenderte_lager_ids = set()
+    gebuchte_anzahl = 0
+
+    for item in items:
+        l_id = int(item["lager_id"])
+        d_raw = item["ausgabe_datum"]
+        d_str = d_raw.strftime("%Y-%m-%d") if hasattr(d_raw, "strftime") else str(d_raw)[:10]
+
+        cur = conn.execute(
+            "UPDATE lager SET bestand = bestand - 1 WHERE id = ? AND bestand > 0",
+            (l_id,),
+        )
+        if cur.rowcount > 0:
+            conn.execute(
+                """
+                INSERT INTO ausgaben (
+                    kamerad_id, lager_id, menge, ausgegeben_am, ausgegeben_von, unterschrift_data, zurueckgenommen_am, zurueckgenommen_von
+                ) VALUES (?, ?, 1, ?, ?, ?, NULL, '')
+            """,
+                (kam_id, l_id, d_str, ausgeber_name.strip(), unterschrift_data.strip()),
+            )
+            geaenderte_lager_ids.add(l_id)
+            gebuchte_anzahl += 1
+
+    for l_id in geaenderte_lager_ids:
+        pruefe_mindestbestand_fuer_lager(conn, l_id, notify=True)
+
+    conn.commit()
+    return gebuchte_anzahl
+
+
+def rueckgabe_durchfuehren(conn, ausgabe_id, lager_id, rueck_datum, ruecknehmer_name=""):
+    d_str = rueck_datum.strftime("%Y-%m-%d") if hasattr(rueck_datum, "strftime") else str(rueck_datum)[:10]
+    conn.execute(
+        "UPDATE ausgaben SET zurueckgenommen_am = ?, zurueckgenommen_von = ? WHERE id = ?",
+        (d_str, ruecknehmer_name.strip(), ausgabe_id),
+    )
+    conn.execute(
+        "UPDATE lager SET bestand = bestand + 1 WHERE id = ?",
+        (lager_id,),
+    )
+    pruefe_mindestbestand_fuer_lager(conn, lager_id, notify=False)
+    conn.commit()
+
+
+def get_sammelkorb_fuer_kamerad(kam_id):
+    korb = st.session_state.get("sammelausgabe_korb", {})
+    return korb.get(int(kam_id), [])
+
+
+def add_zu_sammelkorb(conn, kam_id, lager_id, ausgabe_datum):
+    row = conn.execute(
+        "SELECT kategorie, marke, sorte, groesse, bestand FROM lager WHERE id = ?",
+        (int(lager_id),),
+    ).fetchone()
+    if not row:
+        return False
+
+    kat, mrk, srt, gr, bestand = row
+    korb = st.session_state.setdefault("sammelausgabe_korb", {})
+    liste = korb.setdefault(int(kam_id), [])
+
+    bereits_drin = sum(1 for x in liste if int(x["lager_id"]) == int(lager_id))
+    if bereits_drin >= int(bestand or 0):
+        st.warning("Mehr Stück dieses Artikels sind im Lager nicht mehr verfügbar.")
+        return False
+
+    mrk_txt = f"{mrk} " if mrk and mrk != "-" else ""
+    liste.append(
+        {
+            "lager_id": int(lager_id),
+            "kategorie": kat,
+            "label": f"{kat} – {mrk_txt}{srt} (Gr. {gr})",
+            "ausgabe_datum": ausgabe_datum,
+        }
+    )
+    return True
+
+
+def render_unterschrift_dialog(conn, kam_id, items, current_user):
+    kam_row = conn.execute("SELECT name, spindnummer FROM kameraden WHERE id = ?", (kam_id,)).fetchone()
+    if not kam_row or not items:
+        st.session_state["sammelausgabe_sign_aktiv"] = False
+        return
+
+    kam_name, kam_spind = kam_row
+    ausgeber_txt = current_user["anzeigename"]
+
+    zeilen_md = "\n".join(
+        [f"- **{idx + 1}.** {it['label']} _(Datum: {fmt_datum(it['ausgabe_datum'])})_" for idx, it in enumerate(items)]
+    )
+
+    with st.container(border=True):
+        st.subheader(f"✍️ Gemeinsame Empfangsbestätigung ({len(items)} Artikel)")
+        st.info(
+            f"**Empfänger (Kamerad):** {kam_name}"
+            + (f" (Spind {kam_spind})" if kam_spind else "")
+            + f"  |  **Ausgegeben von:** {ausgeber_txt}\n\n"
+            + f"**Ausgegebene Kleidung:**\n{zeilen_md}"
+        )
+
+        sig_val = _sig_comp(key=f"sig_pad_{kam_id}_{len(items)}", default="")
+
+        b_save, b_no_sig, b_cancel = st.columns([2.4, 1.8, 1])
+        if b_save.button(
+            f"✅ Alle {len(items)} Teile mit Unterschrift ausgeben",
+            type="primary",
+            width="stretch",
+        ):
+            if not sig_val or not isinstance(sig_val, str) or not sig_val.startswith("data:image/png;base64,"):
+                st.error("Bitte zuerst oben unterschreiben (und ggf. auf 'Unterschrift übernehmen' tippen).")
+            else:
+                cnt = sammelausgabe_durchfuehren(
+                    conn,
+                    kam_id,
+                    items,
+                    ausgeber_name=ausgeber_txt,
+                    unterschrift_data=sig_val,
+                )
+                st.session_state["sammelausgabe_korb"][int(kam_id)] = []
+                st.session_state["sammelausgabe_sign_aktiv"] = False
+                st.success(f"{cnt} Teile an {kam_name} mit gemeinsamer Unterschrift ausgegeben (Ausgeber: {ausgeber_txt})!")
+                st.rerun()
+
+        if b_no_sig.button("Ohne Unterschrift buchen", width="stretch"):
+            cnt = sammelausgabe_durchfuehren(
+                conn,
+                kam_id,
+                items,
+                ausgeber_name=ausgeber_txt,
+                unterschrift_data="",
+            )
+            st.session_state["sammelausgabe_korb"][int(kam_id)] = []
+            st.session_state["sammelausgabe_sign_aktiv"] = False
+            st.success(f"{cnt} Teile an {kam_name} ausgegeben (Ausgeber: {ausgeber_txt}).")
+            st.rerun()
+
+        if b_cancel.button("Zurück", width="stretch"):
+            st.session_state["sammelausgabe_sign_aktiv"] = False
+            st.rerun()
+
+
+def render_typ_und_groesse_ausgabe(conn, df_pool, key_prefix, ausgabe_datum_default=None, reserviert_map=None):
+    if df_pool.empty:
+        return None, None
+
+    reserviert_map = reserviert_map or {}
+    df_pool = df_pool.copy()
+    df_pool["verfuegbar"] = df_pool.apply(
+        lambda r: max(0, int(r["bestand"]) - int(reserviert_map.get(int(r["id"]), 0))),
+        axis=1,
+    )
+    df_pool = df_pool[df_pool["verfuegbar"] > 0]
+    if df_pool.empty:
+        return None, None
+
+    def fmt_typ(r):
+        m_str = f"{r['marke']} " if r.get("marke") and r["marke"] != "-" else ""
+        return f"{m_str}{r['sorte']}"
+
+    df_pool["typ_label"] = df_pool.apply(fmt_typ, axis=1)
+    typ_optionen = sorted(df_pool["typ_label"].unique().tolist())
+
+    c_typ, c_gr, c_dat, c_btn = st.columns([2.4, 1.9, 1.4, 1.5])
+    sel_typ = c_typ.selectbox(
+        "Typ / Sorte",
+        typ_optionen,
+        key=f"{key_prefix}_typ",
+        label_visibility="collapsed",
+    )
+
+    df_gr = df_pool[df_pool["typ_label"] == sel_typ].copy()
+    gr_labels = [
+        f"Gr. {r['groesse']} ({int(r['verfuegbar'])}x)" for _, r in df_gr.iterrows()
+    ]
+    sel_gr = c_gr.selectbox(
+        "Größe",
+        gr_labels,
+        key=f"{key_prefix}_gr",
+        label_visibility="collapsed",
+    )
+    sel_lager_id = int(df_gr.iloc[gr_labels.index(sel_gr)]["id"])
+
+    sel_dat = c_dat.date_input(
+        "Ausgabedatum",
+        value=ausgabe_datum_default or date.today(),
+        key=f"{key_prefix}_dat",
+        label_visibility="collapsed",
+    )
+    clicked = c_btn.button(
+        "➕ Vormerken",
+        key=f"{key_prefix}_btn",
+        type="primary",
+        width="stretch",
+    )
+    if clicked:
+        return sel_lager_id, sel_dat
+    return None, None
+
+
+def baue_druck_html(df_best, auto_print=False):
+    datum_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+    zeilen_html = ""
+    for _, r in df_best.iterrows():
+        mrk_txt = r["marke"] if r["marke"] and r["marke"] != "-" else "–"
+        gesamt = int(r["menge"] or 0)
+        bestellt = int(r.get("bestellt_menge") or 0)
+        noch_offen = max(0, gesamt - bestellt)
+        status_best = f"{bestellt}x bestellt / {noch_offen}x offen" if bestellt > 0 else f"{gesamt}x offen"
+        vermerk_txt = r["vermerk"] if r.get("vermerk") else "–"
+        zeilen_html += (
+            f"<tr>"
+            f"<td>{gesamt}x</td>"
+            f"<td>{html.escape(str(r['kategorie']))}</td>"
+            f"<td>{html.escape(str(mrk_txt))}</td>"
+            f"<td>{html.escape(str(r['sorte']))}</td>"
+            f"<td>Gr. {html.escape(str(r['groesse']))}</td>"
+            f"<td>{html.escape(status_best)}</td>"
+            f"<td>{html.escape(str(vermerk_txt))}</td>"
+            f"</tr>"
+        )
+
+    auto_print_script = """
+  <script>
+    window.onload = function() {
+      setTimeout(function() {
+        window.print();
+      }, 150);
+    };
+  </script>""" if auto_print else ""
+
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Bestellliste – Feuerwehr Verwaltung</title>
+  <style>
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 24px;
+      color: #111827;
+    }}
+    h2 {{ margin: 0 0 4px 0; font-size: 20px; }}
+    .meta {{ color: #4b5563; font-size: 12px; margin-bottom: 16px; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+    th, td {{ border: 1px solid #d1d5db; padding: 8px 10px; text-align: left; }}
+    th {{ background: #f3f4f6; }}
+    @media print {{
+      body {{ margin: 0; }}
+    }}
+  </style>
+</head>
+<body>
+  <h2>🚒 Bestellliste – Feuerwehr Verwaltung (Kleiderkammer)</h2>
+  <div class="meta">Stand: {html.escape(datum_str)}</div>
+  <table>
+    <thead>
+      <tr>
+        <th>Gesamt</th>
+        <th>Kategorie</th>
+        <th>Marke</th>
+        <th>Sorte / Typ</th>
+        <th>Größe</th>
+        <th>Bestellstatus</th>
+        <th>Einzelne Hinweise / Reservierungen</th>
+      </tr>
+    </thead>
+    <tbody>
+      {zeilen_html}
+    </tbody>
+  </table>{auto_print_script}
+</body>
+</html>"""
+
+
+def render_druck_widget(df_best):
+    doc_html = baue_druck_html(df_best, auto_print=True)
+    doc_js_escaped = (
+        doc_html.replace("\\", "\\\\")
+        .replace("</script>", "<\\/script>")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace('"', '\\"')
+    )
+
+    html_component = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <style>
+        body {{
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          margin: 0;
+          padding: 4px 0;
+        }}
+        .print-btn {{
+          background: #dc2626;
+          color: #ffffff;
+          border: none;
+          border-radius: 8px;
+          padding: 9px 16px;
+          font-size: 14px;
+          font-weight: 600;
+          cursor: pointer;
+        }}
+        .print-btn:hover {{
+          background: #b91c1c;
+        }}
+        .hint {{
+          font-size: 12px;
+          color: #4b5563;
+          margin-top: 6px;
+        }}
+      </style>
+    </head>
+    <body>
+      <button class="print-btn" onclick="openPrintWindow()">🖨️ Bestellliste drucken</button>
+      <div id="fallback-msg" class="hint"></div>
+      <script>
+        function openPrintWindow() {{
+          var content = "{doc_js_escaped}";
+          var win = window.open("", "_blank", "width=950,height=680");
+          if (win) {{
+            win.document.open();
+            win.document.write(content);
+            win.document.close();
+          }} else {{
+            var msg = document.getElementById("fallback-msg");
+            if (msg) {{
+              msg.textContent = "Popup blockiert – nutze unten die Druckansicht oder Strg+P / Cmd+P.";
+            }}
+          }}
+        }}
+      </script>
+    </body>
+    </html>
+    """
+    components.html(html_component, height=62)
+
+    if "show_inline_print" not in st.session_state:
+        st.session_state["show_inline_print"] = False
+
+    if st.button(
+        "📄 Druckansicht ausblenden" if st.session_state["show_inline_print"] else "📄 Druckansicht anzeigen",
+        key="toggle_inline_print_btn",
+    ):
+        st.session_state["show_inline_print"] = not st.session_state["show_inline_print"]
+        st.rerun()
+
+    if st.session_state["show_inline_print"]:
+        components.html(baue_druck_html(df_best, auto_print=False), height=340, scrolling=True)
+
+
+def lade_aktuellen_user():
+    uid = st.session_state.get("auth_user_id")
+    if not uid:
+        return None
+    conn = get_conn()
+    row = conn.execute(
+        """
+        SELECT id, username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
+               perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste
+        FROM benutzer WHERE id = ?
+    """,
+        (int(uid),),
+    ).fetchone()
+    conn.close()
+    if not row or int(row[6]) != 1:
+        st.session_state["auth_user_id"] = None
+        return None
+    return {
+        "id": int(row[0]),
+        "username": row[1],
+        "anzeigename": row[2],
+        "pw_hash": row[3],
+        "salt": row[4],
+        "ist_admin": int(row[5]) == 1,
+        "pw_muss_geaendert_werden": int(row[7]) == 1,
+        "perm_kameraden": row[8],
+        "perm_lager": row[9],
+        "perm_einbuchen": row[10],
+        "perm_stammdaten": row[11],
+        "perm_bestellliste": row[12],
+    }
+
+
+# ==========================================
+# LOGIN-PRÜFUNG
+# ==========================================
+current_user = lade_aktuellen_user()
+
+if current_user is None:
+    st.title("🚒 Feuerwehr Verwaltung – Anmeldung")
+    col_pad1, col_login, col_pad2 = st.columns([1, 1.5, 1])
+    with col_login:
+        with st.form("login_form"):
+            st.subheader("Bitte anmelden")
+            u_in = st.text_input("Benutzername")
+            p_in = st.text_input("Passwort", type="password")
+            if st.form_submit_button("🔐 Anmelden", type="primary", width="stretch"):
+                conn = get_conn()
+                u_row = conn.execute(
+                    "SELECT id, pw_hash, salt, aktiv FROM benutzer WHERE username = ?",
+                    (u_in.strip(),),
+                ).fetchone()
+                conn.close()
+                if not u_row:
+                    st.error("Benutzername oder Passwort falsch.")
+                elif int(u_row[3]) != 1:
+                    st.error("Dieses Benutzerkonto ist deaktiviert. Bitte beim Admin melden.")
+                elif verify_password(p_in, u_row[1], u_row[2]):
+                    st.session_state["auth_user_id"] = int(u_row[0])
+                    st.rerun()
+                else:
+                    st.error("Benutzername oder Passwort falsch.")
+
+        conn = get_conn()
+        adm_row = conn.execute(
+            "SELECT pw_hash, salt FROM benutzer WHERE username = 'admin'"
+        ).fetchone()
+        conn.close()
+        if adm_row and verify_password("admin123", adm_row[0], adm_row[1]):
+            st.caption("Erst-Login Admin: Benutzername `admin` · Startpasswort `admin123`")
+    st.stop()
+
+
+# ==========================================
+# PFLICHT-PASSWORTÄNDERUNG NACH START- / RESET-PASSWORT
+# ==========================================
+if current_user["pw_muss_geaendert_werden"]:
+    st.title("🔑 Eigenes Passwort festlegen")
+    st.info(
+        f"Hallo **{current_user['anzeigename']}** (`{current_user['username']}`) – "
+        "du nutzt aktuell ein Start- oder zurückgesetztes Passwort. Bitte lege jetzt dein eigenes Passwort fest."
+    )
+    col_p1, col_p_box, col_p2 = st.columns([1, 1.5, 1])
+    with col_p_box:
+        with st.form("force_pw_change"):
+            neu_anzeige = st.text_input("Anzeigename", value=current_user["anzeigename"])
+            p_neu1 = st.text_input("Neues Passwort (mind. 6 Zeichen)*", type="password")
+            p_neu2 = st.text_input("Neues Passwort wiederholen*", type="password")
+            b_ok, b_out = st.columns([2, 1])
+            if b_ok.form_submit_button("💾 Passwort speichern", type="primary", width="stretch"):
+                if len(p_neu1) < 6:
+                    st.error("Das Passwort muss mindestens 6 Zeichen lang sein.")
+                elif p_neu1 != p_neu2:
+                    st.error("Die beiden Passwörter stimmen nicht überein.")
+                else:
+                    pw_h, salt_h = hash_password(p_neu1)
+                    conn = get_conn()
+                    conn.execute(
+                        """
+                        UPDATE benutzer
+                        SET anzeigename = ?, pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 0
+                        WHERE id = ?
+                    """,
+                        (neu_anzeige.strip() or current_user["anzeigename"], pw_h, salt_h, current_user["id"]),
+                    )
+                    conn.commit()
+                    conn.close()
+                    st.success("Dein neues Passwort ist gespeichert!")
+                    st.rerun()
+            if b_out.form_submit_button("Abmelden", width="stretch"):
+                st.session_state["auth_user_id"] = None
+                st.rerun()
+    st.stop()
+
+
+# ==========================================
+# KOPFZEILE, BEREICHSWAHL, MEIN KONTO & LOGOUT
+# ==========================================
+head_c1, head_c2, head_c3 = st.columns([3, 1.4, 1.7])
+head_c1.title("🚒 Feuerwehr Verwaltung")
+bereich_aktiv = head_c2.selectbox(
+    "Bereich",
+    ["👕 Kleiderkammer"],
+    label_visibility="collapsed",
+)
+with head_c3:
+    rolle_badge = "👑 Admin" if current_user["ist_admin"] else "👤 Benutzer"
+    st.write(f"**{current_user['anzeigename']}** (`{current_user['username']}`) · {rolle_badge}")
+    hc_a, hc_b = st.columns(2)
+    if hc_a.button("⚙️ Mein Konto", width="stretch"):
+        st.session_state["show_mein_konto"] = not st.session_state.get("show_mein_konto", False)
+        st.rerun()
+    if hc_b.button("🚪 Abmelden", width="stretch"):
+        st.session_state["auth_user_id"] = None
+        st.session_state["show_mein_konto"] = False
+        st.rerun()
+
+if st.session_state.get("show_mein_konto", False):
+    with st.container(border=True):
+        st.subheader(f"⚙️ Mein Konto – Login: `{current_user['username']}`")
+        st.caption("Dein Login-Benutzername bleibt fest. Anzeigename und Passwort kannst du hier jederzeit selbst ändern.")
+
+        mk_c1, mk_c2 = st.columns(2)
+        with mk_c1:
+            with st.form("mein_anzeigename_form"):
+                st.markdown("**Anzeigename ändern**")
+                mein_name_in = st.text_input("Neuer Anzeigename*", value=current_user["anzeigename"])
+                if st.form_submit_button("Anzeigename speichern", type="primary"):
+                    if mein_name_in.strip():
+                        conn = get_conn()
+                        conn.execute(
+                            "UPDATE benutzer SET anzeigename = ? WHERE id = ?",
+                            (mein_name_in.strip(), current_user["id"]),
+                        )
+                        conn.commit()
+                        conn.close()
+                        st.success("Anzeigename aktualisiert!")
+                        st.rerun()
+                    else:
+                        st.error("Bitte einen Anzeigenamen eingeben.")
+
+        with mk_c2:
+            with st.form("mein_passwort_form", clear_on_submit=True):
+                st.markdown("**Eigenes Passwort ändern**")
+                akt_pw_in = st.text_input("Aktuelles Passwort*", type="password")
+                neu_pw1_in = st.text_input("Neues Passwort (mind. 6 Zeichen)*", type="password")
+                neu_pw2_in = st.text_input("Neues Passwort bestätigen*", type="password")
+                if st.form_submit_button("Passwort ändern", type="primary"):
+                    if not verify_password(akt_pw_in, current_user["pw_hash"], current_user["salt"]):
+                        st.error("Das aktuelle Passwort ist nicht korrekt.")
+                    elif len(neu_pw1_in) < 6:
+                        st.error("Das neue Passwort muss mindestens 6 Zeichen lang sein.")
+                    elif neu_pw1_in != neu_pw2_in:
+                        st.error("Die beiden neuen Passwörter stimmen nicht überein.")
+                    else:
+                        pw_h, salt_h = hash_password(neu_pw1_in)
+                        conn = get_conn()
+                        conn.execute(
+                            "UPDATE benutzer SET pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 0 WHERE id = ?",
+                            (pw_h, salt_h, current_user["id"]),
+                        )
+                        conn.commit()
+                        conn.close()
+                        st.success("Dein Passwort wurde erfolgreich geändert!")
+                        st.rerun()
+
+
+sichtbare_tabs = []
+if current_user["ist_admin"] or current_user["perm_kameraden"] != "none":
+    sichtbare_tabs.append(("kameraden", "👤 Kameraden & Ausgabe"))
+if current_user["ist_admin"] or current_user["perm_lager"] != "none":
+    sichtbare_tabs.append(("lager", "📦 Lagerbestand"))
+if current_user["ist_admin"] or current_user["perm_einbuchen"] == "edit":
+    sichtbare_tabs.append(("einbuchen", "➕ Bestand einbuchen"))
+if current_user["ist_admin"] or current_user["perm_stammdaten"] != "none":
+    sichtbare_tabs.append(("stammdaten", "🏷️ Kategorien, Marken & Sorten"))
+if current_user["ist_admin"] or current_user["perm_bestellliste"] != "none":
+    sichtbare_tabs.append(("bestellliste", "🛒 Bestellliste"))
+if current_user["ist_admin"]:
+    sichtbare_tabs.append(("admin", "🔐 Benutzer & Rechte"))
+
+if not sichtbare_tabs:
+    st.warning("Für dein Konto sind aktuell keine Bereiche freigeschaltet. Bitte wende dich an den Administrator.")
+    st.stop()
+
+tab_objs = st.tabs([label for _, label in sichtbare_tabs])
+tab_map = {key: tab_objs[idx] for idx, (key, _) in enumerate(sichtbare_tabs)}
+
+
+# ==========================================
+# TAB 1: KAMERADEN, SOLL/IST, SAMMELAUSGABE & UNTERSCHRIFT
+# ==========================================
+if "kameraden" in tab_map:
+    with tab_map["kameraden"]:
+        can_edit_kam = current_user["ist_admin"] or current_user["perm_kameraden"] == "edit"
+        conn = get_conn()
+
+        if can_edit_kam:
+            with st.expander("➕ Neuen Kameraden anlegen"):
+                with st.form("neuer_kamerad", clear_on_submit=True):
+                    fc1, fc2, fc3 = st.columns([2, 1, 1])
+                    name = fc1.text_input("Vor- und Nachname*")
+                    spind = fc2.text_input("Spindnummer", placeholder="z.B. 14")
+                    telefon = fc3.text_input("Telefonnummer", placeholder="z.B. 0170 1234567")
+
+                    nc1, nc2 = st.columns([1, 3])
+                    ist_agt = nc1.checkbox("🔥 Atemschutzgeräteträger (AGT)")
+                    notiz = nc2.text_input("Notiz (optional)", placeholder="z.B. Hinweise")
+
+                    if st.form_submit_button("Kamerad speichern", type="primary"):
+                        if name.strip():
+                            conn.execute(
+                                "INSERT INTO kameraden (name, spindnummer, telefonnummer, ist_agt, notiz) VALUES (?, ?, ?, ?, ?)",
+                                (
+                                    name.strip(),
+                                    spind.strip(),
+                                    telefon.strip(),
+                                    1 if ist_agt else 0,
+                                    notiz.strip(),
+                                ),
+                            )
+                            conn.commit()
+                            st.success(f"{name} angelegt!")
+                            st.rerun()
+                        else:
+                            st.error("Bitte einen Namen eingeben.")
+        else:
+            st.caption("🔒 Lesemodus – Du kannst Kameraden und ihre Ausstattung einsehen, aber nichts ändern.")
+
+        df_kam = read_df("SELECT * FROM kameraden ORDER BY name", conn)
+
+        if df_kam.empty:
+            st.info("Noch keine Kameraden angelegt.")
+        else:
+            s_col, k_col, d_col = st.columns([2, 3, 1])
+            such_kam = s_col.text_input("🔍 Suche (Name / Spind)", placeholder="Name oder Spind...")
+
+            if such_kam.strip():
+                q = such_kam.strip().lower()
+                df_kam_filtered = df_kam[
+                    df_kam["name"].str.lower().str.contains(q, na=False)
+                    | df_kam["spindnummer"].fillna("").str.lower().str.contains(q, na=False)
+                ]
+                if df_kam_filtered.empty:
+                    df_kam_filtered = df_kam
+            else:
+                df_kam_filtered = df_kam
+
+            def format_kam_label(r):
+                agt_badge = "  🔥 AGT" if int(r.get("ist_agt") or 0) == 1 else ""
+                spind_txt = f" (Spind {r['spindnummer']})" if r.get("spindnummer") else ""
+                return f"{r['name']}{spind_txt}{agt_badge}"
+
+            kam_labels = [format_kam_label(r) for _, r in df_kam_filtered.iterrows()]
+            auswahl_label = k_col.selectbox("Kamerad auswählen", kam_labels)
+            kam = df_kam_filtered.iloc[kam_labels.index(auswahl_label)]
+            kam_id = int(kam["id"])
+
+            if can_edit_kam:
+                with d_col:
+                    st.write("")
+                    if st.button("🗑️ Löschen", key="del_kam", width="stretch"):
+                        ausg = conn.execute(
+                            "SELECT lager_id, menge FROM ausgaben WHERE kamerad_id = ? AND zurueckgenommen_am IS NULL",
+                            (kam_id,),
+                        ).fetchall()
+                        for l_id, m in ausg:
+                            conn.execute(
+                                "UPDATE lager SET bestand = bestand + ? WHERE id = ?",
+                                (m, l_id),
+                            )
+                            pruefe_mindestbestand_fuer_lager(conn, int(l_id), notify=False)
+                        conn.execute("DELETE FROM ausgaben WHERE kamerad_id = ?", (kam_id,))
+                        conn.execute("DELETE FROM kameraden WHERE id = ?", (kam_id,))
+                        conn.commit()
+                        if "sammelausgabe_korb" in st.session_state:
+                            st.session_state["sammelausgabe_korb"].pop(kam_id, None)
+                        st.rerun()
+
+            agt_badge_txt = "  🔥 **AGT**" if int(kam.get("ist_agt") or 0) == 1 else ""
+            st.info(
+                f"**{kam['name']}**{agt_badge_txt}  |  "
+                f"Spind: **{kam['spindnummer'] or '–'}**  |  "
+                f"Telefon: **{kam['telefonnummer'] or '–'}**"
+                + (f"  |  Notiz: *{kam['notiz']}*" if kam.get("notiz") else "")
+            )
+
+            sammel_items = get_sammelkorb_fuer_kamerad(kam_id)
+            reserviert_map = {}
+            for it in sammel_items:
+                l_id = int(it["lager_id"])
+                reserviert_map[l_id] = reserviert_map.get(l_id, 0) + 1
+
+            if can_edit_kam and sammel_items:
+                if st.session_state.get("sammelausgabe_sign_aktiv", False):
+                    render_unterschrift_dialog(conn, kam_id, sammel_items, current_user)
+                else:
+                    with st.container(border=True):
+                        st.markdown(f"#### 🛒 Vorgemerkte Sammelausgabe ({len(sammel_items)} {'Teil' if len(sammel_items) == 1 else 'Teile'})")
+                        for idx, it in enumerate(sammel_items):
+                            ic1, ic2 = st.columns([5, 1])
+                            ic1.write(f"• **{it['label']}** _(Datum: {fmt_datum(it['ausgabe_datum'])})_")
+                            if ic2.button("Entfernen", key=f"rem_sammel_{kam_id}_{idx}"):
+                                st.session_state["sammelausgabe_korb"][kam_id].pop(idx)
+                                st.rerun()
+
+                        sb1, sb2 = st.columns([2.5, 1.2])
+                        if sb1.button(
+                            f"✍️ Jetzt alle {len(sammel_items)} Teile gemeinsam unterschreiben & ausgeben",
+                            type="primary",
+                            width="stretch",
+                        ):
+                            st.session_state["sammelausgabe_sign_aktiv"] = True
+                            st.rerun()
+                        if sb2.button("Liste leeren", width="stretch"):
+                            st.session_state["sammelausgabe_korb"][kam_id] = []
+                            st.session_state["sammelausgabe_sign_aktiv"] = False
+                            st.rerun()
+
+            if can_edit_kam:
+                with st.expander("✏️ Kameradendaten bearbeiten"):
+                    with st.form(f"edit_kam_{kam_id}"):
+                        ec1, ec2, ec3 = st.columns([2, 1, 1])
+                        e_name = ec1.text_input("Vor- und Nachname*", value=kam["name"])
+                        e_spind = ec2.text_input("Spindnummer", value=kam["spindnummer"] or "")
+                        e_tel = ec3.text_input("Telefonnummer", value=kam["telefonnummer"] or "")
+
+                        en1, en2 = st.columns([1, 3])
+                        e_agt = en1.checkbox(
+                            "🔥 Atemschutzgeräteträger (AGT)",
+                            value=bool(int(kam.get("ist_agt") or 0) == 1),
+                        )
+                        e_notiz = en2.text_input("Notiz", value=kam["notiz"] or "")
+
+                        if st.form_submit_button("Änderungen speichern"):
+                            if e_name.strip():
+                                conn.execute(
+                                    """
+                                    UPDATE kameraden
+                                    SET name = ?, spindnummer = ?, telefonnummer = ?, ist_agt = ?, notiz = ?
+                                    WHERE id = ?
+                                """,
+                                    (
+                                        e_name.strip(),
+                                        e_spind.strip(),
+                                        e_tel.strip(),
+                                        1 if e_agt else 0,
+                                        e_notiz.strip(),
+                                        kam_id,
+                                    ),
+                                )
+                                conn.commit()
+                                st.success("Kameradendaten aktualisiert!")
+                                st.rerun()
+                            else:
+                                st.error("Name darf nicht leer sein.")
+
+            df_besitz_aktuell = read_df(
+                """
+                SELECT a.id as ausgabe_id, l.id as lager_id, l.kategorie, l.marke, l.sorte, l.groesse,
+                       a.menge, a.ausgegeben_am, COALESCE(a.ausgegeben_von, '') as ausgegeben_von,
+                       COALESCE(a.unterschrift_data, '') as unterschrift_data
+                FROM ausgaben a
+                JOIN lager l ON a.lager_id = l.id
+                WHERE a.kamerad_id = ? AND a.zurueckgenommen_am IS NULL
+                ORDER BY a.ausgegeben_am DESC, a.id DESC
+            """,
+                conn,
+                params=(kam_id,),
+            )
+
+            df_besitz_zurueck = read_df(
+                """
+                SELECT a.id as ausgabe_id, l.kategorie, l.marke, l.sorte, l.groesse,
+                       a.menge, a.ausgegeben_am, COALESCE(a.ausgegeben_von, '') as ausgegeben_von,
+                       COALESCE(a.unterschrift_data, '') as unterschrift_data,
+                       a.zurueckgenommen_am, COALESCE(a.zurueckgenommen_von, '') as zurueckgenommen_von
+                FROM ausgaben a
+                JOIN lager l ON a.lager_id = l.id
+                WHERE a.kamerad_id = ? AND a.zurueckgenommen_am IS NOT NULL
+                ORDER BY a.zurueckgenommen_am DESC, a.id DESC
+            """,
+                conn,
+                params=(kam_id,),
+            )
+
+            bereich_modus = st.radio(
+                "Bereich:",
+                ["🎯 Soll / Ist (Einkleidung)", "📦 Freie Ausgabe & Historie"],
+                horizontal=True,
+                label_visibility="collapsed",
+            )
+            st.divider()
+
+            if bereich_modus == "🎯 Soll / Ist (Einkleidung)":
+                df_soll = read_df(
+                    "SELECT kategorie_name, soll_anzahl FROM soll_ausstattung ORDER BY kategorie_name",
+                    conn,
+                )
+
+                if df_soll.empty:
+                    st.info(
+                        "Noch keine Soll-Kategorien festgelegt. Lege unter **'🏷️ Kategorien, Marken & Sorten' → 4. Soll-Ausstattung** fest, welche Kleidung jeder Kamerad erhalten soll."
+                    )
+                else:
+                    for _, s_row in df_soll.iterrows():
+                        kat_n = s_row["kategorie_name"]
+                        soll_anz = int(s_row["soll_anzahl"] or 1)
+                        treffer_kat = df_besitz_aktuell[df_besitz_aktuell["kategorie"] == kat_n]
+                        ist_anz = int(treffer_kat["menge"].sum()) if not treffer_kat.empty else 0
+                        vorgemerkt_kat = sum(1 for x in sammel_items if x["kategorie"] == kat_n)
+                        fehlt_anz = max(0, soll_anz - ist_anz - vorgemerkt_kat)
+
+                        icon = "✅" if fehlt_anz == 0 else "❌"
+                        if fehlt_anz == 0 and vorgemerkt_kat > 0:
+                            status_label = f"Vorgemerkt ({vorgemerkt_kat}x)"
+                        elif fehlt_anz == 0:
+                            status_label = "Vollständig"
+                        else:
+                            status_label = f"Fehlt: {fehlt_anz}x"
+
+                        with st.container(border=True):
+                            h1, h2 = st.columns([3, 1])
+                            h1.write(f"{icon} **{kat_n}** ({ist_anz}/{soll_anz})")
+                            h2.write(f"**{status_label}**")
+
+                            for _, b_row in treffer_kat.iterrows():
+                                ausg_id = int(b_row["ausgabe_id"])
+                                mrk_txt = f"{b_row['marke']} " if b_row["marke"] and b_row["marke"] != "-" else ""
+                                ausgeber_info = f" · Ausgeber: **{b_row['ausgegeben_von']}**" if b_row["ausgegeben_von"] else ""
+                                sig_badge = " · ✍️ Unterschrieben" if b_row["unterschrift_data"] else ""
+                                if can_edit_kam:
+                                    bc1, bc2, bc3 = st.columns([4, 1.5, 1])
+                                    bc1.write(
+                                        f"• {mrk_txt}{b_row['sorte']} (Gr. {b_row['groesse']})  \n"
+                                        f"  _Ausgegeben am: **{fmt_datum(b_row['ausgegeben_am'])}**{ausgeber_info}{sig_badge}_"
+                                    )
+                                    ret_dat = bc2.date_input(
+                                        "Rücknahmedatum",
+                                        value=date.today(),
+                                        key=f"ret_dat_{ausg_id}",
+                                        label_visibility="collapsed",
+                                    )
+                                    if bc3.button("Rückgabe", key=f"soll_ret_{ausg_id}"):
+                                        rueckgabe_durchfuehren(
+                                            conn,
+                                            ausg_id,
+                                            int(b_row["lager_id"]),
+                                            ret_dat,
+                                            ruecknehmer_name=current_user["anzeigename"],
+                                        )
+                                        st.rerun()
+                                else:
+                                    st.write(
+                                        f"• {mrk_txt}{b_row['sorte']} (Gr. {b_row['groesse']}) – "
+                                        f"_Ausgegeben am: **{fmt_datum(b_row['ausgegeben_am'])}**{ausgeber_info}{sig_badge}_"
+                                    )
+
+                            if fehlt_anz > 0 and can_edit_kam:
+                                df_passend = read_df(
+                                    """
+                                    SELECT * FROM lager
+                                    WHERE kategorie = ? AND bestand > 0
+                                    ORDER BY sorte, marke, groesse
+                                """,
+                                    conn,
+                                    params=(kat_n,),
+                                )
+                                if df_passend.empty:
+                                    st.caption(f"Kein Bestand für '{kat_n}' im Lager.")
+                                else:
+                                    st.caption("Typ/Sorte wählen → Größe & Datum → auf Sammelausgabe vormerken:")
+                                    chosen_l_id, chosen_dat = render_typ_und_groesse_ausgabe(
+                                        conn,
+                                        df_passend,
+                                        key_prefix=f"soll_{kam_id}_{kat_n}",
+                                        reserviert_map=reserviert_map,
+                                    )
+                                    if chosen_l_id is not None:
+                                        if add_zu_sammelkorb(conn, kam_id, chosen_l_id, chosen_dat):
+                                            st.session_state["sammelausgabe_sign_aktiv"] = False
+                                            st.rerun()
+
+            else:
+                if can_edit_kam:
+                    st.markdown("#### ➕ Artikel zur Sammelausgabe vormerken")
+                    df_lager = read_df(
+                        "SELECT * FROM lager WHERE bestand > 0 ORDER BY kategorie, sorte, marke, groesse",
+                        conn,
+                    )
+
+                    if df_lager.empty:
+                        st.warning("Aktuell kein Bestand im Lager.")
+                    else:
+                        alle_kats_ausg = sorted(df_lager["kategorie"].unique().tolist())
+                        sel_kat_ausg = st.selectbox("Kategorie", alle_kats_ausg, key="free_ausg_kat")
+                        df_pool_kat = df_lager[df_lager["kategorie"] == sel_kat_ausg].copy()
+                        st.caption("Typ/Sorte wählen → dahinter Größe & Datum:")
+                        chosen_l_id, chosen_dat = render_typ_und_groesse_ausgabe(
+                            conn,
+                            df_pool_kat,
+                            key_prefix=f"free_{kam_id}_{sel_kat_ausg}",
+                            reserviert_map=reserviert_map,
+                        )
+                        if chosen_l_id is not None:
+                            if add_zu_sammelkorb(conn, kam_id, chosen_l_id, chosen_dat):
+                                st.session_state["sammelausgabe_sign_aktiv"] = False
+                                st.rerun()
+
+                st.markdown("#### 📋 Aktuell im Besitz")
+                if df_besitz_aktuell.empty:
+                    st.caption("Noch keine Kleidung zugewiesen.")
+                else:
+                    for _, row in df_besitz_aktuell.iterrows():
+                        ausg_id = int(row["ausgabe_id"])
+                        mrk_txt = f" {row['marke']}" if row["marke"] and row["marke"] != "-" else ""
+                        ausgeber_info = f" · Ausgeber: **{row['ausgegeben_von']}**" if row["ausgegeben_von"] else ""
+                        sig_data = row["unterschrift_data"]
+                        sig_badge = " · ✍️ Unterschrieben" if sig_data else ""
+
+                        if can_edit_kam:
+                            c_info, c_dat, c_btn = st.columns([4, 1.5, 1])
+                            c_info.write(
+                                f"• **{row['kategorie']}**:{mrk_txt} {row['sorte']} (Gr. {row['groesse']})  \n"
+                                f"  _Ausgegeben am: **{fmt_datum(row['ausgegeben_am'])}**{ausgeber_info}{sig_badge}_"
+                            )
+                            r_dat = c_dat.date_input(
+                                "Rücknahmedatum",
+                                value=date.today(),
+                                key=f"free_ret_dat_{ausg_id}",
+                                label_visibility="collapsed",
+                            )
+                            if c_btn.button("Rückgabe", key=f"ret_{ausg_id}"):
+                                rueckgabe_durchfuehren(
+                                    conn,
+                                    ausg_id,
+                                    int(row["lager_id"]),
+                                    r_dat,
+                                    ruecknehmer_name=current_user["anzeigename"],
+                                )
+                                st.rerun()
+                        else:
+                            st.write(
+                                f"• **{row['kategorie']}**:{mrk_txt} {row['sorte']} (Gr. {row['groesse']}) – "
+                                f"_Ausgegeben am: **{fmt_datum(row['ausgegeben_am'])}**{ausgeber_info}{sig_badge}_"
+                            )
+
+                        if sig_data:
+                            with st.expander(f"✍️ Unterschrift anzeigen ({row['kategorie']} – {row['sorte']} Gr. {row['groesse']})"):
+                                st.markdown(
+                                    f'<img src="{sig_data}" style="background:#ffffff; border:1px solid #d1d5db; border-radius:8px; padding:6px; max-width:320px; width:100%;" />',
+                                    unsafe_allow_html=True,
+                                )
+
+                st.markdown("#### 🕒 Zurückgegebene Kleidung")
+                if df_besitz_zurueck.empty:
+                    st.caption("Noch keine Rücknahmen vermerkt.")
+                else:
+                    for _, z_row in df_besitz_zurueck.iterrows():
+                        mrk_txt = f" {z_row['marke']}" if z_row["marke"] and z_row["marke"] != "-" else ""
+                        ausg_von = f" ({z_row['ausgegeben_von']})" if z_row["ausgegeben_von"] else ""
+                        rueck_von = f" ({z_row['zurueckgenommen_von']})" if z_row["zurueckgenommen_von"] else ""
+                        st.write(
+                            f"• **{z_row['kategorie']}**:{mrk_txt} {z_row['sorte']} (Gr. {z_row['groesse']})  \n"
+                            f"  _Ausgegeben: **{fmt_datum(z_row['ausgegeben_am'])}**{ausg_von}  →  "
+                            f"Zurückgenommen: **{fmt_datum(z_row['zurueckgenommen_am'])}**{rueck_von}_"
+                        )
+                        if z_row["unterschrift_data"]:
+                            with st.expander(f"✍️ Ausgabe-Unterschrift ({z_row['kategorie']} – {z_row['sorte']})"):
+                                st.markdown(
+                                    f'<img src="{z_row["unterschrift_data"]}" style="background:#ffffff; border:1px solid #d1d5db; border-radius:8px; padding:6px; max-width:320px; width:100%;" />',
+                                    unsafe_allow_html=True,
+                                )
+
+        conn.close()
+
+
+# ==========================================
+# TAB 2: LAGERBESTAND (KATEGORIEN + GESAMTLISTE)
+# ==========================================
+if "lager" in tab_map:
+    with tab_map["lager"]:
+        can_edit_lager = current_user["ist_admin"] or current_user["perm_lager"] == "edit"
+        if not can_edit_lager:
+            st.caption("🔒 Lesemodus – Du kannst den Lagerbestand ansehen, aber keine Mengen oder Mindestbestände ändern.")
+
+        conn = get_conn()
+        df_l = read_df(
+            "SELECT id, kategorie, marke, sorte, groesse, bestand, mindestbestand FROM lager ORDER BY kategorie, marke, sorte, groesse",
+            conn,
+        )
+
+        if df_l.empty:
+            st.info("Noch kein Lagerbestand vorhanden.")
+        else:
+            sub_ansicht = st.radio(
+                "Ansicht wählen:",
+                ["🗂️ Nach Kategorien (Übersicht)", "📋 Gesamtliste & Mehrfachfilter"],
+                horizontal=True,
+            )
+            st.divider()
+
+            if sub_ansicht == "🗂️ Nach Kategorien (Übersicht)":
+                kategorien_liste = sorted(df_l["kategorie"].unique().tolist())
+
+                if "aktive_lager_kat" not in st.session_state or st.session_state["aktive_lager_kat"] not in kategorien_liste:
+                    st.session_state["aktive_lager_kat"] = kategorien_liste[0]
+
+                st.markdown("#### Kategorie auswählen:")
+                cols_per_row = 4
+                for i in range(0, len(kategorien_liste), cols_per_row):
+                    row_kats = kategorien_liste[i : i + cols_per_row]
+                    cols = st.columns(cols_per_row)
+                    for idx, kat_name in enumerate(row_kats):
+                        df_sub = df_l[df_l["kategorie"] == kat_name]
+                        gesamt_stk = int(df_sub["bestand"].sum())
+                        unter_min = int((df_sub["bestand"] < df_sub["mindestbestand"]).sum())
+                        warn_badge = f" · ⚠️ {unter_min}" if unter_min > 0 else ""
+                        is_selected = st.session_state["aktive_lager_kat"] == kat_name
+
+                        btn_label = f"{'📂' if is_selected else '📁'} {kat_name}\n({gesamt_stk} Stk.{warn_badge})"
+                        if cols[idx].button(
+                            btn_label,
+                            key=f"kat_tile_{kat_name}",
+                            type="primary" if is_selected else "secondary",
+                            width="stretch",
+                        ):
+                            st.session_state["aktive_lager_kat"] = kat_name
+                            st.rerun()
+
+                st.divider()
+                akt_kat = st.session_state["aktive_lager_kat"]
+                df_kat_detail = df_l[df_l["kategorie"] == akt_kat].copy()
+
+                st.subheader(f"📂 {akt_kat}")
+
+                fc1, fc2, fc3, fc4 = st.columns(4)
+                mrk_in_kat = sorted(df_kat_detail["marke"].unique().tolist())
+                srt_in_kat = sorted(df_kat_detail["sorte"].unique().tolist())
+                gr_in_kat = sorted(df_kat_detail["groesse"].unique().tolist())
+
+                sel_sub_mrk = fc1.multiselect(
+                    "Marke", mrk_in_kat, placeholder="Alle Marken", key=f"kat_view_mrk_{akt_kat}"
+                )
+                sel_sub_srt = fc2.multiselect(
+                    "Sorte / Typ", srt_in_kat, placeholder="Alle Sorten", key=f"kat_view_srt_{akt_kat}"
+                )
+                sel_sub_gr = fc3.multiselect(
+                    "Größe", gr_in_kat, placeholder="Alle Größen", key=f"kat_view_gr_{akt_kat}"
+                )
+                sel_sub_status = fc4.selectbox(
+                    "Bestandsstatus",
+                    ["Alle", "Unter Mindestbestand", "Verfügbar (> 0)", "Leer (0)"],
+                    key=f"kat_view_status_{akt_kat}",
+                )
+
+                if sel_sub_mrk:
+                    df_kat_detail = df_kat_detail[df_kat_detail["marke"].isin(sel_sub_mrk)]
+                if sel_sub_srt:
+                    df_kat_detail = df_kat_detail[df_kat_detail["sorte"].isin(sel_sub_srt)]
+                if sel_sub_gr:
+                    df_kat_detail = df_kat_detail[df_kat_detail["groesse"].isin(sel_sub_gr)]
+                if sel_sub_status == "Unter Mindestbestand":
+                    df_kat_detail = df_kat_detail[df_kat_detail["bestand"] < df_kat_detail["mindestbestand"]]
+                elif sel_sub_status == "Verfügbar (> 0)":
+                    df_kat_detail = df_kat_detail[df_kat_detail["bestand"] > 0]
+                elif sel_sub_status == "Leer (0)":
+                    df_kat_detail = df_kat_detail[df_kat_detail["bestand"] == 0]
+
+                if can_edit_lager:
+                    df_kat_detail["Löschen"] = False
+                    edited_kat_df = st.data_editor(
+                        df_kat_detail[["id", "marke", "sorte", "groesse", "bestand", "mindestbestand", "Löschen"]],
+                        disabled=["id", "marke", "sorte", "groesse"],
+                        hide_index=True,
+                        width="stretch",
+                        key=f"editor_kat_{akt_kat}",
+                    )
+                    if st.button("💾 Änderungen in dieser Kategorie speichern", key="save_kat_view"):
+                        for _, r in edited_kat_df.iterrows():
+                            l_id = int(r["id"])
+                            if r["Löschen"]:
+                                conn.execute("DELETE FROM ausgaben WHERE lager_id = ?", (l_id,))
+                                conn.execute("DELETE FROM lager WHERE id = ?", (l_id,))
+                            else:
+                                conn.execute(
+                                    "UPDATE lager SET bestand = ?, mindestbestand = ? WHERE id = ?",
+                                    (int(r["bestand"]), int(r["mindestbestand"]), l_id),
+                                )
+                                pruefe_mindestbestand_fuer_lager(conn, l_id, notify=False)
+                        conn.commit()
+                        st.success(f"Bestand für '{akt_kat}' gespeichert!")
+                        st.rerun()
+                else:
+                    st.dataframe(
+                        df_kat_detail[["marke", "sorte", "groesse", "bestand", "mindestbestand"]],
+                        hide_index=True,
+                        width="stretch",
+                    )
+
+            else:
+                st.markdown("**🔍 Kombinierbare Filter über alle Kategorien:**")
+                f_col1, f_col2, f_col3, f_col4, f_col5 = st.columns(5)
+
+                alle_kat = sorted(df_l["kategorie"].unique().tolist())
+                alle_mrk = sorted(df_l["marke"].unique().tolist())
+                alle_sorten = sorted(df_l["sorte"].unique().tolist())
+                alle_groessen = sorted(df_l["groesse"].unique().tolist())
+
+                sel_f_kat = f_col1.multiselect("Kategorie", alle_kat, placeholder="Alle")
+                sel_f_mrk = f_col2.multiselect("Marke", alle_mrk, placeholder="Alle")
+                sel_f_sorten = f_col3.multiselect("Sorte / Typ", alle_sorten, placeholder="Alle")
+                sel_f_gr = f_col4.multiselect("Größe", alle_groessen, placeholder="Alle")
+                sel_f_status = f_col5.selectbox(
+                    "Bestandsstatus",
+                    ["Alle", "Unter Mindestbestand", "Verfügbar (> 0)", "Leer (0)"],
+                )
+
+                mask = pd.Series(True, index=df_l.index)
+                if sel_f_kat:
+                    mask &= df_l["kategorie"].isin(sel_f_kat)
+                if sel_f_mrk:
+                    mask &= df_l["marke"].isin(sel_f_mrk)
+                if sel_f_sorten:
+                    mask &= df_l["sorte"].isin(sel_f_sorten)
+                if sel_f_gr:
+                    mask &= df_l["groesse"].isin(sel_f_gr)
+                if sel_f_status == "Unter Mindestbestand":
+                    mask &= df_l["bestand"] < df_l["mindestbestand"]
+                elif sel_f_status == "Verfügbar (> 0)":
+                    mask &= df_l["bestand"] > 0
+                elif sel_f_status == "Leer (0)":
+                    mask &= df_l["bestand"] == 0
+
+                df_l_view = df_l[mask].copy()
+                st.caption(f"Treffer: **{len(df_l_view)}** von {len(df_l)} Einträgen")
+
+                if can_edit_lager:
+                    df_l_view["Löschen"] = False
+                    edited_df = st.data_editor(
+                        df_l_view,
+                        disabled=["id", "kategorie", "marke", "sorte", "groesse"],
+                        hide_index=True,
+                        width="stretch",
+                    )
+                    if st.button("💾 Änderungen an der Gesamtliste speichern"):
+                        for _, r in edited_df.iterrows():
+                            l_id = int(r["id"])
+                            if r["Löschen"]:
+                                conn.execute("DELETE FROM ausgaben WHERE lager_id = ?", (l_id,))
+                                conn.execute("DELETE FROM lager WHERE id = ?", (l_id,))
+                            else:
+                                conn.execute(
+                                    "UPDATE lager SET bestand = ?, mindestbestand = ? WHERE id = ?",
+                                    (int(r["bestand"]), int(r["mindestbestand"]), l_id),
+                                )
+                                pruefe_mindestbestand_fuer_lager(conn, l_id, notify=False)
+                        conn.commit()
+                        st.success("Lagerbestand und Bestellliste aktualisiert!")
+                        st.rerun()
+                else:
+                    st.dataframe(
+                        df_l_view[["kategorie", "marke", "sorte", "groesse", "bestand", "mindestbestand"]],
+                        hide_index=True,
+                        width="stretch",
+                    )
+        conn.close()
+
+
+# ==========================================
+# TAB 3: EIGENER REITER FÜR BESTAND EINBUCHEN
+# ==========================================
+if "einbuchen" in tab_map:
+    with tab_map["einbuchen"]:
+        conn = get_conn()
+        df_kat = read_df("SELECT * FROM kategorien ORDER BY name", conn)
+        df_sorten = read_df(
+            """
+            SELECT s.id, s.name as sorte, s.kategorie_id, k.name as kategorie, s.marke_id, m.name as marke
+            FROM sorten s
+            JOIN kategorien k ON s.kategorie_id = k.id
+            LEFT JOIN marken m ON s.marke_id = m.id
+            ORDER BY s.name
+        """,
+            conn,
+        )
+
+        st.subheader("➕ Bestand einbuchen / neu anlegen")
+        if df_kat.empty:
+            st.info("Starte im Tab **'🏷️ Kategorien, Marken & Sorten'** und lege dort deine erste Kategorie an.")
+        else:
+            kat_liste = df_kat["name"].tolist()
+            sel_kat = st.selectbox("1. Kategorie wählen", kat_liste, key="einbuch_kat")
+            kat_id = int(df_kat[df_kat["name"] == sel_kat].iloc[0]["id"])
+
+            df_mrk_passend = read_df(
+                """
+                SELECT m.id, m.name
+                FROM marken m
+                JOIN marke_kategorien mk ON m.id = mk.marke_id
+                WHERE mk.kategorie_id = ?
+                ORDER BY m.name
+            """,
+                conn,
+                params=(kat_id,),
+            )
+
+            mrk_liste = ["- (Keine Marke)"] + df_mrk_passend["name"].tolist() + ["➕ Neue Marke für diese Kategorie anlegen..."]
+            sel_mrk_raw = st.selectbox("2. Marke wählen (nur für diese Kategorie)", mrk_liste, key="einbuch_mrk")
+
+            sub_sorten = df_sorten[df_sorten["kategorie_id"] == kat_id]
+            if sel_mrk_raw not in ["- (Keine Marke)", "➕ Neue Marke für diese Kategorie anlegen..."]:
+                mit_mrk = sub_sorten[sub_sorten["marke"] == sel_mrk_raw]["sorte"].unique().tolist()
+                ohne_mrk = sub_sorten[sub_sorten["marke"].isna()]["sorte"].unique().tolist()
+                passende_sorten = list(dict.fromkeys(mit_mrk + ohne_mrk))
+            elif sel_mrk_raw == "- (Keine Marke)":
+                passende_sorten = sub_sorten[sub_sorten["marke"].isna()]["sorte"].unique().tolist()
+            else:
+                passende_sorten = []
+
+            sorten_optionen = passende_sorten + ["➕ Neue Sorte / Typ direkt hier eingeben..."]
+            sel_sorte_opt = st.selectbox("3. Sorte / Typ wählen", sorten_optionen, key="einbuch_sorte_opt")
+
+            with st.form("bestand_einbuchen", clear_on_submit=True):
+                neue_marke_input = ""
+                if sel_mrk_raw == "➕ Neue Marke für diese Kategorie anlegen...":
+                    neue_marke_input = st.text_input(f"Name der neuen Marke (wird '{sel_kat}' zugeordnet)*", placeholder="z.B. S-GARD")
+
+                neue_sorte = ""
+                if sel_sorte_opt == "➕ Neue Sorte / Typ direkt hier eingeben...":
+                    neue_sorte = st.text_input("Name der neuen Sorte / des Typs*", placeholder="z.B. Swissguard, Swisshunter")
+
+                c1, c2, c3 = st.columns(3)
+                groesse = c1.text_input("Größe*", placeholder="z.B. 52, 43, L, 10")
+                anzahl = c2.number_input("Anzahl (wird addiert)", min_value=0, value=1)
+                mindest = c3.number_input("Mindestbestand", min_value=0, value=2)
+
+                if st.form_submit_button("💾 Im Bestand speichern", type="primary"):
+                    if sel_mrk_raw == "➕ Neue Marke für diese Kategorie anlegen...":
+                        mrk_final = neue_marke_input.strip()
+                    elif sel_mrk_raw == "- (Keine Marke)":
+                        mrk_final = "-"
+                    else:
+                        mrk_final = sel_mrk_raw
+
+                    sorte_final = neue_sorte.strip() if neue_sorte else sel_sorte_opt
+
+                    if not mrk_final or not sorte_final or sorte_final == "➕ Neue Sorte / Typ direkt hier eingeben..." or not groesse.strip():
+                        st.error("Bitte Marke, Sorte/Typ und Größe vollständig angeben.")
+                    else:
+                        mrk_id = None
+                        if mrk_final != "-":
+                            conn.execute("INSERT INTO marken (name) VALUES (?) ON CONFLICT DO NOTHING", (mrk_final,))
+                            row_m = conn.execute("SELECT id FROM marken WHERE name = ?", (mrk_final,)).fetchone()
+                            if row_m:
+                                mrk_id = int(row_m[0])
+                                conn.execute(
+                                    "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                                    (mrk_id, kat_id),
+                                )
+
+                        conn.execute(
+                            "INSERT INTO sorten (kategorie_id, marke_id, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                            (kat_id, mrk_id, sorte_final),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO lager (kategorie, marke, sorte, groesse, bestand, mindestbestand)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(kategorie, marke, sorte, groesse)
+                            DO UPDATE SET bestand = lager.bestand + excluded.bestand,
+                                          mindestbestand = excluded.mindestbestand
+                        """,
+                            (sel_kat, mrk_final, sorte_final, groesse.strip(), int(anzahl), int(mindest)),
+                        )
+                        row_l = conn.execute(
+                            "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
+                            (sel_kat, mrk_final, sorte_final, groesse.strip()),
+                        ).fetchone()
+                        if row_l:
+                            pruefe_mindestbestand_fuer_lager(conn, int(row_l[0]), notify=True)
+                        conn.commit()
+                        mrk_txt = f"{mrk_final} " if mrk_final != "-" else ""
+                        st.success(f"{anzahl}x {mrk_txt}{sorte_final} (Gr. {groesse.strip()}) gespeichert!")
+                        st.rerun()
+        conn.close()
+
+
+# ==========================================
+# TAB 4: KATEGORIEN, MARKEN, SORTEN & SOLL-AUSSTATTUNG
+# ==========================================
+if "stammdaten" in tab_map:
+    with tab_map["stammdaten"]:
+        can_edit_stamm = current_user["ist_admin"] or current_user["perm_stammdaten"] == "edit"
+        if not can_edit_stamm:
+            st.caption("🔒 Lesemodus – Du kannst Kategorien, Marken, Sorten und Soll-Ausstattung einsehen, aber nicht ändern.")
+
+        st.subheader("🏷️ Eigene Stammdaten verwalten")
+        conn = get_conn()
+        col_k, col_m, col_s = st.columns(3)
+
+        # --- SPALTE 1: KATEGORIEN ---
+        with col_k:
+            st.markdown("#### 1. Kategorien")
+            if can_edit_stamm:
+                with st.form("neue_kat", clear_on_submit=True):
+                    n_kat = st.text_input("Neue Kategorie", placeholder="z.B. Einsatzhosen, Jacken")
+                    if st.form_submit_button("Anlegen", width="stretch"):
+                        if n_kat.strip():
+                            conn.execute("INSERT INTO kategorien (name) VALUES (?) ON CONFLICT DO NOTHING", (n_kat.strip(),))
+                            conn.commit()
+                            st.rerun()
+
+            df_k_show = read_df("SELECT id, name FROM kategorien ORDER BY name", conn)
+            with st.expander(f"📋 Kategorien-Liste öffnen ({len(df_k_show)})", expanded=False):
+                if df_k_show.empty:
+                    st.caption("Noch keine Kategorien angelegt.")
+                else:
+                    for _, row in df_k_show.iterrows():
+                        if can_edit_stamm:
+                            c_txt, c_edit, c_del = st.columns([3, 1, 1])
+                            c_txt.write(f"• {row['name']}")
+                            edit_open = c_edit.button("✏️", key=f"btn_edit_kat_{row['id']}", help="Umbenennen")
+                            if c_del.button("🗑️", key=f"del_kat_{row['id']}", help="Kategorie löschen"):
+                                conn.execute("DELETE FROM soll_ausstattung WHERE kategorie_name = ?", (row["name"],))
+                                conn.execute("DELETE FROM marke_kategorien WHERE kategorie_id = ?", (int(row["id"]),))
+                                conn.execute("DELETE FROM sorten WHERE kategorie_id = ?", (int(row["id"]),))
+                                conn.execute("DELETE FROM kategorien WHERE id = ?", (int(row["id"]),))
+                                conn.commit()
+                                st.rerun()
+
+                            if st.session_state.get(f"edit_kat_open_{row['id']}") or edit_open:
+                                st.session_state[f"edit_kat_open_{row['id']}"] = True
+                                neu_val = st.text_input("Neuer Name", value=row["name"], key=f"in_kat_{row['id']}")
+                                if st.button("Speichern", key=f"save_kat_{row['id']}"):
+                                    if neu_val.strip():
+                                        conn.execute("UPDATE soll_ausstattung SET kategorie_name = ? WHERE kategorie_name = ?", (neu_val.strip(), row["name"]))
+                                        conn.execute("UPDATE lager SET kategorie = ? WHERE kategorie = ?", (neu_val.strip(), row["name"]))
+                                        conn.execute("UPDATE bestellliste SET kategorie = ? WHERE kategorie = ?", (neu_val.strip(), row["name"]))
+                                        conn.execute("UPDATE kategorien SET name = ? WHERE id = ?", (neu_val.strip(), int(row["id"])))
+                                        conn.commit()
+                                        st.session_state[f"edit_kat_open_{row['id']}"] = False
+                                        st.rerun()
+                        else:
+                            st.write(f"• {row['name']}")
+
+        # --- SPALTE 2: MARKEN + KATEGORIE-ZUORDNUNG ---
+        with col_m:
+            st.markdown("#### 2. Marken & Zuordnung")
+            df_k_all = read_df("SELECT id, name FROM kategorien ORDER BY name", conn)
+
+            if can_edit_stamm:
+                if df_k_all.empty:
+                    st.caption("Lege links zuerst mindestens eine Kategorie an.")
+                else:
+                    with st.form("neue_mrk", clear_on_submit=True):
+                        n_mrk = st.text_input("Markenname (1x anlegen)", placeholder="z.B. S-GARD")
+                        sel_kats_for_mrk = st.multiselect(
+                            "Gilt für welche Kategorien?*",
+                            df_k_all["name"].tolist(),
+                            placeholder="Kategorien auswählen...",
+                        )
+                        if st.form_submit_button("Marke & Zuordnung speichern", width="stretch"):
+                            if not n_mrk.strip():
+                                st.error("Bitte einen Markennamen eingeben.")
+                            elif not sel_kats_for_mrk:
+                                st.error("Bitte mindestens eine Kategorie auswählen.")
+                            else:
+                                conn.execute("INSERT INTO marken (name) VALUES (?) ON CONFLICT DO NOTHING", (n_mrk.strip(),))
+                                m_id = int(conn.execute("SELECT id FROM marken WHERE name = ?", (n_mrk.strip(),)).fetchone()[0])
+                                for k_name in sel_kats_for_mrk:
+                                    k_id = int(df_k_all[df_k_all["name"] == k_name].iloc[0]["id"])
+                                    conn.execute(
+                                        "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                                        (m_id, k_id),
+                                    )
+                                conn.commit()
+                                st.rerun()
+
+            df_m_show = read_df("SELECT id, name FROM marken ORDER BY name", conn)
+            with st.expander(f"📋 Marken-Liste öffnen ({len(df_m_show)})", expanded=False):
+                if df_m_show.empty:
+                    st.caption("Noch keine Marken angelegt.")
+                else:
+                    for _, row in df_m_show.iterrows():
+                        m_id = int(row["id"])
+                        zugeordnete_kats = [
+                            r[0]
+                            for r in conn.execute(
+                                """
+                                SELECT k.name FROM kategorien k
+                                JOIN marke_kategorien mk ON k.id = mk.kategorie_id
+                                WHERE mk.marke_id = ?
+                                ORDER BY k.name
+                            """,
+                                (m_id,),
+                            ).fetchall()
+                        ]
+                        kat_badges = ", ".join(zugeordnete_kats) if zugeordnete_kats else "Keine Kategorie"
+
+                        if can_edit_stamm:
+                            c_txt, c_edit, c_del = st.columns([3, 1, 1])
+                            c_txt.write(f"• **{row['name']}**  \n  _{kat_badges}_")
+                            edit_open = c_edit.button("✏️", key=f"btn_edit_mrk_{m_id}", help="Marke & Kategorien bearbeiten")
+                            if c_del.button("🗑️", key=f"del_mrk_{m_id}", help="Marke löschen"):
+                                conn.execute("DELETE FROM marke_kategorien WHERE marke_id = ?", (m_id,))
+                                conn.execute("UPDATE sorten SET marke_id = NULL WHERE marke_id = ?", (m_id,))
+                                conn.execute("DELETE FROM marken WHERE id = ?", (m_id,))
+                                conn.commit()
+                                st.rerun()
+
+                            if st.session_state.get(f"edit_mrk_open_{m_id}") or edit_open:
+                                st.session_state[f"edit_mrk_open_{m_id}"] = True
+                                neu_val = st.text_input("Markenname", value=row["name"], key=f"in_mrk_{m_id}")
+                                neu_kats = st.multiselect(
+                                    "Zugeordnete Kategorien",
+                                    df_k_all["name"].tolist() if not df_k_all.empty else [],
+                                    default=[k for k in zugeordnete_kats if k in df_k_all["name"].values],
+                                    key=f"in_mrk_kats_{m_id}",
+                                )
+                                if st.button("Speichern", key=f"save_mrk_{m_id}"):
+                                    if neu_val.strip():
+                                        conn.execute("UPDATE lager SET marke = ? WHERE marke = ?", (neu_val.strip(), row["name"]))
+                                        conn.execute("UPDATE bestellliste SET marke = ? WHERE marke = ?", (neu_val.strip(), row["name"]))
+                                        conn.execute("UPDATE marken SET name = ? WHERE id = ?", (neu_val.strip(), m_id))
+                                        conn.execute("DELETE FROM marke_kategorien WHERE marke_id = ?", (m_id,))
+                                        for k_name in neu_kats:
+                                            k_id = int(df_k_all[df_k_all["name"] == k_name].iloc[0]["id"])
+                                            conn.execute(
+                                                "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                                                (m_id, k_id),
+                                            )
+                                        conn.commit()
+                                        st.session_state[f"edit_mrk_open_{m_id}"] = False
+                                        st.rerun()
+                        else:
+                            st.write(f"• **{row['name']}**  \n  _{kat_badges}_")
+
+        # --- SPALTE 3: SORTEN / TYPEN ---
+        with col_s:
+            st.markdown("#### 3. Sorten / Typen")
+            df_k_all = read_df("SELECT id, name FROM kategorien ORDER BY name", conn)
+
+            if can_edit_stamm:
+                if df_k_all.empty:
+                    st.caption("Lege links zuerst eine Kategorie an.")
+                else:
+                    s_kat_name = st.selectbox("1. Kategorie für neue Sorte", df_k_all["name"].tolist(), key="stamm_sorte_kat")
+                    k_id_sel = int(df_k_all[df_k_all["name"] == s_kat_name].iloc[0]["id"])
+
+                    df_m_for_kat = read_df(
+                        """
+                        SELECT m.id, m.name
+                        FROM marken m
+                        JOIN marke_kategorien mk ON m.id = mk.marke_id
+                        WHERE mk.kategorie_id = ?
+                        ORDER BY m.name
+                    """,
+                        conn,
+                        params=(k_id_sel,),
+                    )
+
+                    with st.form("neue_sorte", clear_on_submit=True):
+                        s_mrk_opt = ["Keine feste Marke"] + df_m_for_kat["name"].tolist()
+                        s_mrk_name = st.selectbox("2. Marke (passend zur Kategorie)", s_mrk_opt)
+                        s_name = st.text_input("3. Sorte / Typ*", placeholder="z.B. Swissguard, Swisshunter")
+                        if st.form_submit_button("Sorte anlegen", width="stretch"):
+                            if s_name.strip():
+                                m_id = None
+                                if s_mrk_name != "Keine feste Marke" and not df_m_for_kat.empty:
+                                    m_id = int(df_m_for_kat[df_m_for_kat["name"] == s_mrk_name].iloc[0]["id"])
+                                conn.execute(
+                                    "INSERT INTO sorten (kategorie_id, marke_id, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                                    (k_id_sel, m_id, s_name.strip()),
+                                )
+                                conn.commit()
+                                st.rerun()
+
+            df_s_show = read_df(
+                """
+                SELECT s.id, s.name as sorte, k.name as kategorie, COALESCE(m.name, '') as marke
+                FROM sorten s
+                JOIN kategorien k ON s.kategorie_id = k.id
+                LEFT JOIN marken m ON s.marke_id = m.id
+                ORDER BY k.name, m.name, s.name
+            """,
+                conn,
+            )
+            with st.expander(f"📋 Sorten / Typen öffnen ({len(df_s_show)})", expanded=False):
+                if df_s_show.empty:
+                    st.caption("Noch keine Sorten/Typen angelegt.")
+                else:
+                    for _, row in df_s_show.iterrows():
+                        mrk_str = f" {row['marke']}" if row["marke"] else ""
+                        if can_edit_stamm:
+                            c_txt, c_edit, c_del = st.columns([3, 1, 1])
+                            c_txt.write(f"• **{row['kategorie']}**:{mrk_str} {row['sorte']}")
+                            edit_open = c_edit.button("✏️", key=f"btn_edit_sorte_{row['id']}", help="Bearbeiten")
+                            if c_del.button("🗑️", key=f"del_sorte_{row['id']}", help="Sorte löschen"):
+                                conn.execute("DELETE FROM sorten WHERE id = ?", (int(row["id"]),))
+                                conn.commit()
+                                st.rerun()
+
+                            if st.session_state.get(f"edit_sorte_open_{row['id']}") or edit_open:
+                                st.session_state[f"edit_sorte_open_{row['id']}"] = True
+                                neu_val = st.text_input("Neue Sorte / Typ", value=row["sorte"], key=f"in_sorte_{row['id']}")
+                                if st.button("Speichern", key=f"save_sorte_{row['id']}"):
+                                    if neu_val.strip():
+                                        conn.execute("UPDATE lager SET sorte = ? WHERE sorte = ?", (neu_val.strip(), row["sorte"]))
+                                        conn.execute("UPDATE bestellliste SET sorte = ? WHERE sorte = ?", (neu_val.strip(), row["sorte"]))
+                                        conn.execute("UPDATE sorten SET name = ? WHERE id = ?", (neu_val.strip(), int(row["id"])))
+                                        conn.commit()
+                                        st.session_state[f"edit_sorte_open_{row['id']}"] = False
+                                        st.rerun()
+                        else:
+                            st.write(f"• **{row['kategorie']}**:{mrk_str} {row['sorte']}")
+
+        st.divider()
+        st.subheader("4. Einheitliche Soll-Ausstattung pro Kamerad")
+        st.caption(
+            "Lege hier fest, welche Kategorien (und in welcher Soll-Anzahl) **jeder Kamerad** standardmäßig erhalten soll."
+        )
+        df_k_soll_opts = read_df("SELECT name FROM kategorien ORDER BY name", conn)
+        if can_edit_stamm:
+            if df_k_soll_opts.empty:
+                st.info("Lege oben zuerst Kategorien an, um sie als Soll-Ausstattung festzulegen.")
+            else:
+                with st.form("add_soll_kat", clear_on_submit=True):
+                    sc1, sc2, sc3 = st.columns([3, 1, 1])
+                    soll_kat_sel = sc1.selectbox("Kategorie zur Soll-Ausstattung hinzufügen", df_k_soll_opts["name"].tolist())
+                    soll_anz_val = sc2.number_input("Soll-Anzahl", min_value=1, max_value=20, value=1)
+                    if sc3.form_submit_button("Festlegen", width="stretch"):
+                        conn.execute(
+                            """
+                            INSERT INTO soll_ausstattung (kategorie_name, soll_anzahl)
+                            VALUES (?, ?)
+                            ON CONFLICT(kategorie_name) DO UPDATE SET soll_anzahl = excluded.soll_anzahl
+                        """,
+                            (soll_kat_sel, int(soll_anz_val)),
+                        )
+                        conn.commit()
+                        st.rerun()
+
+        df_soll_list = read_df(
+            "SELECT kategorie_name, soll_anzahl FROM soll_ausstattung ORDER BY kategorie_name",
+            conn,
+        )
+        with st.expander(f"📋 Soll-Ausstattung öffnen ({len(df_soll_list)})", expanded=False):
+            if df_soll_list.empty:
+                st.caption("Noch keine Soll-Kategorien festgelegt.")
+            else:
+                for _, s_r in df_soll_list.iterrows():
+                    k_nm = s_r["kategorie_name"]
+                    s_cnt = int(s_r["soll_anzahl"])
+                    if can_edit_stamm:
+                        rc1, rc2, rc3 = st.columns([3, 1, 1])
+                        rc1.write(f"• **{k_nm}** – Soll: **{s_cnt}x** pro Kamerad")
+                        neu_cnt = rc2.number_input(
+                            "Soll", min_value=1, max_value=20, value=s_cnt, key=f"soll_num_{k_nm}", label_visibility="collapsed"
+                        )
+                        if neu_cnt != s_cnt:
+                            conn.execute(
+                                "UPDATE soll_ausstattung SET soll_anzahl = ? WHERE kategorie_name = ?",
+                                (int(neu_cnt), k_nm),
+                            )
+                            conn.commit()
+                            st.rerun()
+                        if rc3.button("🗑️", key=f"del_soll_{k_nm}", help="Aus Soll-Ausstattung entfernen"):
+                            conn.execute("DELETE FROM soll_ausstattung WHERE kategorie_name = ?", (k_nm,))
+                            conn.commit()
+                            st.rerun()
+                    else:
+                        st.write(f"• **{k_nm}** – Soll: **{s_cnt}x** pro Kamerad")
+
+        if current_user["ist_admin"]:
+            st.divider()
+            with st.expander("⚠️ Komplette Datenbank auf Null zurücksetzen (nur Admin)"):
+                st.warning("Löscht alle Kategorien, Marken, Sorten, Soll-Vorgaben, Bestände, Kameraden und Ausgaben unwiderruflich (Benutzerkonten bleiben erhalten).")
+                if st.button("Alles komplett löschen & neu starten", type="primary"):
+                    for tbl in [
+                        "ausgaben",
+                        "bestell_hinweise",
+                        "bestellliste",
+                        "lager",
+                        "sorten",
+                        "marke_kategorien",
+                        "marken",
+                        "kategorien",
+                        "soll_ausstattung",
+                        "kameraden",
+                    ]:
+                        conn.execute(f"DELETE FROM {tbl}")
+                    conn.commit()
+                    st.success("Alles gelöscht! Du startest jetzt komplett bei Null.")
+                    st.rerun()
+
+        conn.close()
+
+
+# ==========================================
+# TAB 5: BESTELLLISTE + EINZELNE HINWEISE + TEILLIEFERUNG + BESTELLSTAND + DRUCK
+# ==========================================
+if "bestellliste" in tab_map:
+    with tab_map["bestellliste"]:
+        can_edit_best = current_user["ist_admin"] or current_user["perm_bestellliste"] == "edit"
+        st.subheader("🛒 Bestellliste")
+        conn = get_conn()
+        pruefe_alle_mindestbestaende(conn)
+
+        if can_edit_best:
+            with st.expander("➕ Position manuell zur Bestellliste hinzufügen / erweitern"):
+                df_k_opts = read_df("SELECT name FROM kategorien ORDER BY name", conn)
+                df_m_opts = read_df("SELECT name FROM marken ORDER BY name", conn)
+                df_s_opts = read_df("SELECT DISTINCT name FROM sorten ORDER BY name", conn)
+                df_l_opts = read_df(
+                    "SELECT kategorie, marke, sorte, groesse FROM lager ORDER BY kategorie, sorte, groesse",
+                    conn,
+                )
+
+                with st.form("add_bestell_item", clear_on_submit=True):
+                    b1, b2, b3 = st.columns(3)
+                    kat_choices = sorted(list(set(df_k_opts["name"].tolist() + df_l_opts["kategorie"].tolist())))
+                    mrk_choices = ["-"] + sorted(list(set(df_m_opts["name"].tolist() + [m for m in df_l_opts["marke"].tolist() if m and m != "-"])))
+                    srt_choices = sorted(list(set(df_s_opts["name"].tolist() + df_l_opts["sorte"].tolist())))
+
+                    add_kat = b1.selectbox("Kategorie*", kat_choices + ["Eigene eingeben..."]) if kat_choices else "Eigene eingeben..."
+                    add_kat_custom = b1.text_input("Kategorie (falls eigene)", placeholder="z.B. Einsatzhosen")
+                    add_mrk = b2.selectbox("Marke", mrk_choices + ["Eigene eingeben..."])
+                    add_mrk_custom = b2.text_input("Marke (falls eigene)", placeholder="z.B. S-GARD")
+                    add_srt = b3.selectbox("Sorte / Typ*", srt_choices + ["Eigene eingeben..."]) if srt_choices else "Eigene eingeben..."
+                    add_srt_custom = b3.text_input("Sorte / Typ (falls eigene)", placeholder="z.B. Swissguard")
+
+                    d1, d2, d3 = st.columns([1.2, 1, 2.8])
+                    add_gr = d1.text_input("Größe*", placeholder="z.B. 52")
+                    add_menge = d2.number_input("Menge*", min_value=1, value=1)
+                    add_vermerk = d3.text_input("Einzelner Hinweis (optional)", placeholder="z.B. für Toni")
+
+                    if st.form_submit_button("➕ Auf Bestellliste setzen", type="primary"):
+                        k_val = add_kat_custom.strip() if add_kat == "Eigene eingeben..." else add_kat
+                        m_val = (add_mrk_custom.strip() if add_mrk == "Eigene eingeben..." else add_mrk) or "-"
+                        s_val = add_srt_custom.strip() if add_srt == "Eigene eingeben..." else add_srt
+
+                        if not k_val or not s_val or not add_gr.strip():
+                            st.error("Bitte Kategorie, Sorte/Typ und Größe ausfüllen.")
+                        else:
+                            gr_val = add_gr.strip()
+                            add_cnt = int(add_menge)
+                            existing = conn.execute(
+                                "SELECT id, auto_menge, manuell_menge FROM bestellliste WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
+                                (k_val, m_val, s_val, gr_val),
+                            ).fetchone()
+                            if existing:
+                                b_id = int(existing[0])
+                                new_man = int(existing[2] or 0) + add_cnt
+                                grund_txt = f"Manuell ergänzt ({new_man}x)"
+                                if int(existing[1] or 0) > 0:
+                                    grund_txt = f"Mindestbestand ({int(existing[1])}x) + {new_man}x manuell"
+                                conn.execute(
+                                    "UPDATE bestellliste SET manuell_menge = ?, grund = ? WHERE id = ?",
+                                    (new_man, grund_txt, b_id),
+                                )
+                            else:
+                                conn.execute(
+                                    """
+                                    INSERT INTO bestellliste (kategorie, marke, sorte, groesse, auto_menge, manuell_menge, bestellt_menge, menge, grund, vermerk)
+                                    VALUES (?, ?, ?, ?, 0, ?, 0, ?, ?, '')
+                                """,
+                                    (k_val, m_val, s_val, gr_val, add_cnt, add_cnt, f"Manuell ergänzt ({add_cnt}x)"),
+                                )
+                                b_id = int(
+                                    conn.execute(
+                                        "SELECT id FROM bestellliste WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
+                                        (k_val, m_val, s_val, gr_val),
+                                    ).fetchone()[0]
+                                )
+
+                            if add_vermerk.strip():
+                                conn.execute(
+                                    "INSERT INTO bestell_hinweise (bestell_id, anzahl, hinweis) VALUES (?, ?, ?)",
+                                    (b_id, add_cnt, add_vermerk.strip()),
+                                )
+                            aktualisiere_bestell_summen(conn, b_id)
+                            conn.commit()
+                            st.success(f"{add_cnt}x {s_val} (Gr. {gr_val}) zur Bestellliste hinzugefügt!")
+                            st.rerun()
+
+        df_best = read_df("SELECT * FROM bestellliste ORDER BY kategorie, sorte, groesse", conn)
+
+        if df_best.empty:
+            st.success("Alles im grünen Bereich! Keine offenen Bestellungen nötig.")
+        else:
+            render_druck_widget(df_best)
+
+            df_tabelle = df_best.copy()
+            df_tabelle["Noch zu bestellen"] = (df_tabelle["menge"] - df_tabelle["bestellt_menge"]).clip(lower=0)
+            st.dataframe(
+                df_tabelle[
+                    [
+                        "kategorie",
+                        "marke",
+                        "sorte",
+                        "groesse",
+                        "menge",
+                        "bestellt_menge",
+                        "Noch zu bestellen",
+                        "vermerk",
+                        "grund",
+                    ]
+                ].rename(
+                    columns={
+                        "kategorie": "Kategorie",
+                        "marke": "Marke",
+                        "sorte": "Sorte / Typ",
+                        "groesse": "Größe",
+                        "menge": "Fehlmenge gesamt",
+                        "bestellt_menge": "Bereits bestellt",
+                        "vermerk": "Einzelne Hinweise",
+                        "grund": "Grund",
+                    }
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+
+            if can_edit_best:
+                st.divider()
+                st.markdown("#### 📝 Einzelne Hinweise / Reservierungen verwalten (z. B. *„1x für Toni“*)")
+                pos_labels = [
+                    f"{int(r['menge'])}x {r['kategorie']} – {(r['marke'] + ' ') if r['marke'] and r['marke'] != '-' else ''}{r['sorte']} (Gr. {r['groesse']})"
+                    for _, r in df_best.iterrows()
+                ]
+                sel_pos_label = st.selectbox("Position auswählen", pos_labels, key="hinweis_pos_sel")
+                sel_pos_row = df_best.iloc[pos_labels.index(sel_pos_label)]
+                sel_b_id = int(sel_pos_row["id"])
+                max_stk = max(1, int(sel_pos_row["menge"]))
+
+                df_hinweise = read_df(
+                    "SELECT id, anzahl, hinweis FROM bestell_hinweise WHERE bestell_id = ? ORDER BY id",
+                    conn,
+                    params=(sel_b_id,),
+                )
+                if not df_hinweise.empty:
+                    for _, h_r in df_hinweise.iterrows():
+                        hc1, hc2 = st.columns([5, 1])
+                        hc1.write(f"• **{int(h_r['anzahl'])}x** davon: {h_r['hinweis']}")
+                        if hc2.button("Entfernen", key=f"del_hw_{int(h_r['id'])}"):
+                            conn.execute("DELETE FROM bestell_hinweise WHERE id = ?", (int(h_r["id"]),))
+                            aktualisiere_bestell_summen(conn, sel_b_id)
+                            conn.commit()
+                            st.rerun()
+
+                with st.form(f"add_hw_form_{sel_b_id}", clear_on_submit=True):
+                    hw_c1, hw_c2, hw_c3 = st.columns([1.2, 3.5, 1.3])
+                    hw_anz = hw_c1.number_input("Anzahl davon", min_value=1, max_value=max_stk, value=1)
+                    hw_txt = hw_c2.text_input(
+                        "Hinweis / Empfänger*",
+                        placeholder="z.B. für Toni (1 Helm davon)",
+                    )
+                    if hw_c3.form_submit_button("➕ Hinweis speichern", width="stretch"):
+                        if hw_txt.strip():
+                            conn.execute(
+                                "INSERT INTO bestell_hinweise (bestell_id, anzahl, hinweis) VALUES (?, ?, ?)",
+                                (sel_b_id, int(hw_anz), hw_txt.strip()),
+                            )
+                            aktualisiere_bestell_summen(conn, sel_b_id)
+                            conn.commit()
+                            st.rerun()
+                        else:
+                            st.error("Bitte einen Hinweis eingeben.")
+
+                st.divider()
+                st.markdown("#### 📋 Bestellung beim Lieferanten & Teillieferung verbuchen")
+
+                if st.button("📤 Offene Mengen jetzt als 'Beim Lieferanten bestellt' markieren"):
+                    for _, r in df_best.iterrows():
+                        b_id = int(r["id"])
+                        conn.execute(
+                            "UPDATE bestellliste SET bestellt_menge = ? WHERE id = ?",
+                            (int(r["menge"]), b_id),
+                        )
+                    conn.commit()
+                    st.success("Aktueller Stand als bestellt vermerkt! Spätere Ausgaben werden getrennt als noch offen gezählt.")
+                    st.rerun()
+
+                with st.form("teillieferung_form"):
+                    st.markdown("**Wareneingang / Teillieferung ins Lager übernehmen:**")
+                    geliefert_inputs = {}
+                    for _, r in df_best.iterrows():
+                        b_id = int(r["id"])
+                        mrk_txt = f"{r['marke']} " if r["marke"] and r["marke"] != "-" else ""
+                        gesamt_m = int(r["menge"])
+                        best_m = int(r["bestellt_menge"] or 0)
+                        default_geliefert = best_m if best_m > 0 else gesamt_m
+
+                        lc1, lc2, lc3 = st.columns([3.5, 1.3, 2.2])
+                        lc1.write(
+                            f"**{r['kategorie']}**: {mrk_txt}{r['sorte']} (**Gr. {r['groesse']}**)  \n"
+                            f"_Bedarf: {gesamt_m}x · Bestellt: {best_m}x_"
+                        )
+                        geliefert_cnt = lc2.number_input(
+                            "Geliefert",
+                            min_value=0,
+                            max_value=max(gesamt_m, 99),
+                            value=default_geliefert,
+                            key=f"deliv_cnt_{b_id}",
+                        )
+                        rest_hinweis = lc3.text_input(
+                            "Notiz bei Restmenge",
+                            value="",
+                            placeholder="z.B. 1x nicht in Lieferung",
+                            key=f"deliv_note_{b_id}",
+                        )
+                        geliefert_inputs[b_id] = (r, int(geliefert_cnt), rest_hinweis.strip())
+
+                    if st.form_submit_button("📦 Gelieferte Mengen ins Lager übernehmen", type="primary"):
+                        gebuchte_zeilen = 0
+                        for b_id, (r, gel_cnt, rest_note) in geliefert_inputs.items():
+                            if gel_cnt <= 0:
+                                continue
+                            gebuchte_zeilen += 1
+                            mrk_val = r["marke"] or "-"
+
+                            existing_l = conn.execute(
+                                "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
+                                (r["kategorie"], mrk_val, r["sorte"], r["groesse"]),
+                            ).fetchone()
+                            if existing_l:
+                                l_id = int(existing_l[0])
+                                conn.execute(
+                                    "UPDATE lager SET bestand = bestand + ? WHERE id = ?",
+                                    (gel_cnt, l_id),
+                                )
+                            else:
+                                conn.execute(
+                                    """
+                                    INSERT INTO lager (kategorie, marke, sorte, groesse, bestand, mindestbestand)
+                                    VALUES (?, ?, ?, ?, ?, 1)
+                                """,
+                                    (r["kategorie"], mrk_val, r["sorte"], r["groesse"], gel_cnt),
+                                )
+                                l_id = int(
+                                    conn.execute(
+                                        "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
+                                        (r["kategorie"], mrk_val, r["sorte"], r["groesse"]),
+                                    ).fetchone()[0]
+                                )
+
+                            man_m = int(r["manuell_menge"] or 0)
+                            new_man_m = max(0, man_m - gel_cnt)
+                            best_m = int(r["bestellt_menge"] or 0)
+                            new_best_m = max(0, best_m - gel_cnt)
+
+                            conn.execute(
+                                "UPDATE bestellliste SET manuell_menge = ?, bestellt_menge = ? WHERE id = ?",
+                                (new_man_m, new_best_m, b_id),
+                            )
+
+                            pruefe_mindestbestand_fuer_lager(conn, l_id, notify=False)
+                            still_exists = conn.execute(
+                                "SELECT id, menge FROM bestellliste WHERE id = ?", (b_id,)
+                            ).fetchone()
+                            if still_exists:
+                                if rest_note:
+                                    offen_rest = int(still_exists[1])
+                                    conn.execute(
+                                        "INSERT INTO bestell_hinweise (bestell_id, anzahl, hinweis) VALUES (?, ?, ?)",
+                                        (b_id, offen_rest, rest_note),
+                                    )
+                                aktualisiere_bestell_summen(conn, b_id)
+
+                        conn.commit()
+                        if gebuchte_zeilen > 0:
+                            st.success("Gelieferte Mengen ins Lager übernommen! Nicht gelieferte Restmengen bleiben auf der Liste.")
+                            st.rerun()
+                        else:
+                            st.info("Keine gelieferte Menge größer 0 eingetragen.")
+
+                if st.button("🗑️ Bestellliste komplett leeren (ohne Bestand zu erhöhen)"):
+                    conn.execute("DELETE FROM bestell_hinweise")
+                    conn.execute("DELETE FROM bestellliste")
+                    conn.commit()
+                    st.rerun()
+            else:
+                st.caption("🔒 Lesemodus – Du kannst die Bestellliste ansehen und drucken, aber nichts ändern.")
+        conn.close()
+
+
+# ==========================================
+# TAB 6: BENUTZER & RECHTE (ADMIN-VERWALTUNG)
+# ==========================================
+if "admin" in tab_map:
+    with tab_map["admin"]:
+        st.subheader("🔐 Benutzerkonten & Rechteverwaltung")
+        st.caption(
+            f"Als Admin kannst du Konten anlegen, Rechte steuern und Passwörter auf das Startpasswort `{RESET_START_PW}` "
+            "zurücksetzen (Benutzer legen danach ihr eigenes Passwort selbst fest)."
+        )
+        conn = get_conn()
+
+        PERM_LABELS = {
+            "none": "❌ Kein Zugriff",
+            "view": "👁️ Nur ansehen",
+            "edit": "✏️ Ansehen & bearbeiten",
+        }
+        PERM_KEYS = list(PERM_LABELS.keys())
+
+        EINBUCH_LABELS = {
+            "none": "❌ Kein Zugriff",
+            "edit": "✏️ Bestand einbuchen erlaubt",
+        }
+        EINBUCH_KEYS = list(EINBUCH_LABELS.keys())
+
+        with st.expander("➕ Neuen Benutzer-Account anlegen", expanded=True):
+            with st.form("neuer_user_form", clear_on_submit=True):
+                u_c1, u_c2, u_c3 = st.columns(3)
+                new_username = u_c1.text_input("Benutzername (Login – dauerhaft)*", placeholder="z.B. max.mueller")
+                new_anzeige = u_c2.text_input("Anzeigename (später selbst änderbar)*", placeholder="z.B. Max Müller")
+                new_pw = u_c3.text_input("Start-Passwort*", type="password", placeholder=f"z.B. {RESET_START_PW}")
+
+                new_is_admin = st.checkbox("👑 Vollzugriff als Administrator (darf auch Benutzer & Rechte verwalten)")
+
+                st.markdown("**Berechtigungen pro Bereich (falls kein Admin):**")
+                p_c1, p_c2, p_c3, p_c4, p_c5 = st.columns(5)
+                p_kam = p_c1.selectbox("Kameraden & Ausgabe", PERM_KEYS, index=2, format_func=lambda k: PERM_LABELS[k])
+                p_lag = p_c2.selectbox("Lagerbestand", PERM_KEYS, index=1, format_func=lambda k: PERM_LABELS[k])
+                p_ein = p_c3.selectbox("Bestand einbuchen", EINBUCH_KEYS, index=0, format_func=lambda k: EINBUCH_LABELS[k])
+                p_stm = p_c4.selectbox("Kategorien/Marken/Soll", PERM_KEYS, index=0, format_func=lambda k: PERM_LABELS[k])
+                p_bst = p_c5.selectbox("Bestellliste", PERM_KEYS, index=1, format_func=lambda k: PERM_LABELS[k])
+
+                if st.form_submit_button("✅ Benutzer anlegen", type="primary"):
+                    if not new_username.strip() or not new_anzeige.strip() or not new_pw:
+                        st.error("Bitte Benutzername, Anzeigename und Start-Passwort ausfüllen.")
+                    else:
+                        exists = conn.execute(
+                            "SELECT id FROM benutzer WHERE username = ?", (new_username.strip(),)
+                        ).fetchone()
+                        if exists:
+                            st.error("Dieser Benutzername existiert bereits.")
+                        else:
+                            pw_h, salt_h = hash_password(new_pw)
+                            if new_is_admin:
+                                p_kam = p_lag = p_ein = p_stm = p_bst = "edit"
+                            conn.execute(
+                                """
+                                INSERT INTO benutzer (
+                                    username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
+                                    perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste
+                                ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?)
+                            """,
+                                (
+                                    new_username.strip(),
+                                    new_anzeige.strip(),
+                                    pw_h,
+                                    salt_h,
+                                    1 if new_is_admin else 0,
+                                    p_kam,
+                                    p_lag,
+                                    p_ein,
+                                    p_stm,
+                                    p_bst,
+                                ),
+                            )
+                            conn.commit()
+                            st.success(f"Benutzer '{new_anzeige.strip()}' angelegt (muss beim ersten Login ein eigenes Passwort vergeben).")
+                            st.rerun()
+
+        st.divider()
+        st.markdown("#### Bestehende Benutzer & Rechte anpassen")
+        df_users = read_df("SELECT * FROM benutzer ORDER BY id", conn)
+
+        for _, u_row in df_users.iterrows():
+            u_id = int(u_row["id"])
+            is_self = u_id == current_user["id"]
+            status_txt = "🟢 Aktiv" if int(u_row["aktiv"]) == 1 else "🔴 Deaktiviert"
+            rolle_txt = "👑 Admin" if int(u_row["ist_admin"]) == 1 else "👤 Benutzer"
+            reset_hinweis = " · 🔑 Reset aktiv" if int(u_row.get("pw_muss_geaendert_werden") or 0) == 1 else ""
+
+            with st.container(border=True):
+                st.markdown(
+                    f"**{u_row['anzeigename']}** · Login: `{u_row['username']}` · {rolle_txt} · {status_txt}{reset_hinweis}"
+                )
+                with st.form(f"edit_user_{u_id}"):
+                    ec1, ec2 = st.columns([3, 1.5])
+                    ec1.text_input("Login-Benutzername (fest)", value=u_row["username"], disabled=True)
+                    ed_aktiv = ec2.checkbox("Konto aktiv", value=bool(int(u_row["aktiv"]) == 1), disabled=is_self)
+                    ed_admin = ec2.checkbox("👑 Admin", value=bool(int(u_row["ist_admin"]) == 1), disabled=is_self)
+
+                    ep1, ep2, ep3, ep4, ep5 = st.columns(5)
+                    ed_kam = ep1.selectbox(
+                        "Kameraden & Ausgabe",
+                        PERM_KEYS,
+                        index=PERM_KEYS.index(u_row["perm_kameraden"]) if u_row["perm_kameraden"] in PERM_KEYS else 1,
+                        format_func=lambda k: PERM_LABELS[k],
+                    )
+                    ed_lag = ep2.selectbox(
+                        "Lagerbestand",
+                        PERM_KEYS,
+                        index=PERM_KEYS.index(u_row["perm_lager"]) if u_row["perm_lager"] in PERM_KEYS else 1,
+                        format_func=lambda k: PERM_LABELS[k],
+                    )
+                    ed_ein = ep3.selectbox(
+                        "Bestand einbuchen",
+                        EINBUCH_KEYS,
+                        index=EINBUCH_KEYS.index(u_row["perm_einbuchen"]) if u_row["perm_einbuchen"] in EINBUCH_KEYS else 0,
+                        format_func=lambda k: EINBUCH_LABELS[k],
+                    )
+                    ed_stm = ep4.selectbox(
+                        "Kategorien/Marken/Soll",
+                        PERM_KEYS,
+                        index=PERM_KEYS.index(u_row["perm_stammdaten"]) if u_row["perm_stammdaten"] in PERM_KEYS else 0,
+                        format_func=lambda k: PERM_LABELS[k],
+                    )
+                    ed_bst = ep5.selectbox(
+                        "Bestellliste",
+                        PERM_KEYS,
+                        index=PERM_KEYS.index(u_row["perm_bestellliste"]) if u_row["perm_bestellliste"] in PERM_KEYS else 1,
+                        format_func=lambda k: PERM_LABELS[k],
+                    )
+
+                    if is_self:
+                        b_save, = st.columns(1)
+                        b_reset = None
+                        b_del = None
+                    else:
+                        b_save, b_reset, b_del = st.columns([2, 1.5, 1])
+
+                    if b_save.form_submit_button("💾 Rechte speichern", width="stretch"):
+                        if ed_admin:
+                            ed_kam = ed_lag = ed_ein = ed_stm = ed_bst = "edit"
+                        conn.execute(
+                            """
+                            UPDATE benutzer
+                            SET ist_admin = ?, aktiv = ?,
+                                perm_kameraden = ?, perm_lager = ?, perm_einbuchen = ?,
+                                perm_stammdaten = ?, perm_bestellliste = ?
+                            WHERE id = ?
+                        """,
+                            (
+                                1 if ed_admin else 0,
+                                1 if ed_aktiv else 0,
+                                ed_kam,
+                                ed_lag,
+                                ed_ein,
+                                ed_stm,
+                                ed_bst,
+                                u_id,
+                            ),
+                        )
+                        conn.commit()
+                        st.success("Rechte gespeichert!")
+                        st.rerun()
+
+                    if b_reset is not None and b_reset.form_submit_button(
+                        f"🔄 Passwort auf '{RESET_START_PW}' zurücksetzen", width="stretch"
+                    ):
+                        pw_h, salt_h = hash_password(RESET_START_PW)
+                        conn.execute(
+                            """
+                            UPDATE benutzer
+                            SET pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 1
+                            WHERE id = ?
+                        """,
+                            (pw_h, salt_h, u_id),
+                        )
+                        conn.commit()
+                        st.success(
+                            f"Passwort für '{u_row['anzeigename']}' auf '{RESET_START_PW}' zurückgesetzt. "
+                            "Der Benutzer muss beim nächsten Login ein eigenes Passwort vergeben."
+                        )
+                        st.rerun()
+
+                    if b_del is not None and b_del.form_submit_button("🗑️ Konto löschen", width="stretch"):
+                        conn.execute("DELETE FROM benutzer WHERE id = ?", (u_id,))
+                        conn.commit()
+                        st.rerun()
+
+        conn.close()
