@@ -2,6 +2,7 @@ import hashlib
 import html
 import os
 import sqlite3
+import time
 from datetime import datetime, date
 import pandas as pd
 import streamlit as st
@@ -18,11 +19,17 @@ st.set_page_config(page_title="Feuerwehr Verwaltung", page_icon="🚒", layout="
 
 DB_FILE = "kleiderkammer.db"
 RESET_START_PW = "start123"
+MAX_LOGIN_ATTEMPTS = 5
+LOGIN_LOCK_SECONDS = 300  # 5 Minuten
 
 _sig_comp = components.declare_component(
     "sig_pad",
     path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "sig_component"),
 )
+
+
+def is_streamlit_cloud() -> bool:
+    return bool(os.environ.get("STREAMLIT_SHARING_MODE") or os.environ.get("STREAMLIT_SERVER_HEADLESS"))
 
 
 def get_database_url() -> str:
@@ -41,6 +48,8 @@ def is_postgres() -> bool:
 class PgCursorWrapper:
     """Wandelt ?-Platzhalter und lastrowid-Abfragen transparent auf PostgreSQL um."""
 
+    TABLES_WITHOUT_ID = ("MARKE_KATEGORIEN", "SOLL_AUSSTATTUNG")
+
     def __init__(self, cur):
         self._cur = cur
         self.lastrowid = None
@@ -49,11 +58,11 @@ class PgCursorWrapper:
         adapted = sql.replace("?", "%s")
         stripped = adapted.lstrip()
         upper = adapted.upper()
+        has_no_id = any(f"INSERT INTO {tbl}" in upper for tbl in self.TABLES_WITHOUT_ID)
         if (
             stripped.upper().startswith("INSERT ")
             and "RETURNING" not in upper
-            and not stripped.upper().startswith("INSERT INTO MARKE_KATEGORIEN")
-            and not stripped.upper().startswith("INSERT INTO SOLL_AUSSTATTUNG")
+            and not has_no_id
         ):
             adapted = adapted.rstrip().rstrip(";") + " RETURNING id"
         return adapted
@@ -123,6 +132,11 @@ def get_conn():
             raise RuntimeError("psycopg2-binary ist nicht installiert. Bitte 'pip install -r requirements.txt' ausführen.")
         conn = psycopg2.connect(db_url)
         return PgConnWrapper(conn)
+    if is_streamlit_cloud():
+        raise RuntimeError(
+            "DATABASE_URL ist in den Streamlit Secrets nicht gesetzt! "
+            "Bitte unter App settings -> Secrets als einzeiligen String eintragen, damit Daten dauerhaft in Neon gespeichert werden."
+        )
     return sqlite3.connect(DB_FILE, check_same_thread=False)
 
 
@@ -167,6 +181,40 @@ def hash_password(password: str, salt_hex: str = None) -> tuple[str, str]:
 def verify_password(password: str, pw_hash: str, salt_hex: str) -> bool:
     check_hash, _ = hash_password(password, salt_hex)
     return check_hash == pw_hash
+
+
+def get_login_lock_remaining(username: str) -> int:
+    key = (username or "").strip().lower() or "__empty__"
+    fails = st.session_state.setdefault("login_failures", {})
+    entry = fails.get(key)
+    if not entry:
+        return 0
+    locked_until = entry.get("locked_until", 0.0)
+    rem = int(locked_until - time.time())
+    if rem > 0:
+        return rem
+    if locked_until > 0:
+        fails.pop(key, None)
+    return 0
+
+
+def record_failed_login(username: str) -> int:
+    key = (username or "").strip().lower() or "__empty__"
+    fails = st.session_state.setdefault("login_failures", {})
+    entry = fails.get(key, {"count": 0, "locked_until": 0.0})
+    entry["count"] = int(entry.get("count", 0)) + 1
+    if entry["count"] >= MAX_LOGIN_ATTEMPTS:
+        entry["locked_until"] = time.time() + LOGIN_LOCK_SECONDS
+        entry["count"] = 0
+    fails[key] = entry
+    return get_login_lock_remaining(username)
+
+
+def clear_failed_login(username: str):
+    key = (username or "").strip().lower() or "__empty__"
+    fails = st.session_state.get("login_failures")
+    if fails and key in fails:
+        fails.pop(key, None)
 
 
 def init_db():
@@ -957,7 +1005,7 @@ def lade_aktuellen_user():
 
 
 # ==========================================
-# LOGIN-PRÜFUNG
+# LOGIN-PRÜFUNG (MIT FEHLVERSUCH-SPERRE)
 # ==========================================
 current_user = lade_aktuellen_user()
 
@@ -970,21 +1018,38 @@ if current_user is None:
             u_in = st.text_input("Benutzername")
             p_in = st.text_input("Passwort", type="password")
             if st.form_submit_button("🔐 Anmelden", type="primary", width="stretch"):
-                conn = get_conn()
-                u_row = conn.execute(
-                    "SELECT id, pw_hash, salt, aktiv FROM benutzer WHERE username = ?",
-                    (u_in.strip(),),
-                ).fetchone()
-                conn.close()
-                if not u_row:
-                    st.error("Benutzername oder Passwort falsch.")
-                elif int(u_row[3]) != 1:
-                    st.error("Dieses Benutzerkonto ist deaktiviert. Bitte beim Admin melden.")
-                elif verify_password(p_in, u_row[1], u_row[2]):
-                    st.session_state["auth_user_id"] = int(u_row[0])
-                    st.rerun()
+                clean_user = u_in.strip()
+                rem_lock = get_login_lock_remaining(clean_user)
+                if rem_lock > 0:
+                    mins, secs = divmod(rem_lock, 60)
+                    st.error(f"Zu viele Fehlversuche. Bitte {mins}m {secs:02d}s warten.")
                 else:
-                    st.error("Benutzername oder Passwort falsch.")
+                    conn = get_conn()
+                    u_row = conn.execute(
+                        "SELECT id, pw_hash, salt, aktiv FROM benutzer WHERE username = ?",
+                        (clean_user,),
+                    ).fetchone()
+                    conn.close()
+                    if not u_row:
+                        rem_after = record_failed_login(clean_user)
+                        if rem_after > 0:
+                            mins, secs = divmod(rem_after, 60)
+                            st.error(f"Zu viele Fehlversuche. Login für {mins}m {secs:02d}s gesperrt.")
+                        else:
+                            st.error("Benutzername oder Passwort falsch.")
+                    elif int(u_row[3]) != 1:
+                        st.error("Dieses Benutzerkonto ist deaktiviert. Bitte beim Admin melden.")
+                    elif verify_password(p_in, u_row[1], u_row[2]):
+                        clear_failed_login(clean_user)
+                        st.session_state["auth_user_id"] = int(u_row[0])
+                        st.rerun()
+                    else:
+                        rem_after = record_failed_login(clean_user)
+                        if rem_after > 0:
+                            mins, secs = divmod(rem_after, 60)
+                            st.error(f"Zu viele Fehlversuche. Login für {mins}m {secs:02d}s gesperrt.")
+                        else:
+                            st.error("Benutzername oder Passwort falsch.")
 
         conn = get_conn()
         adm_row = conn.execute(
