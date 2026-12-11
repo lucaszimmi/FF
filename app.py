@@ -22,6 +22,21 @@ RESET_START_PW = "start123"
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_LOCK_SECONDS = 300  # 5 Minuten
 
+WORKSPACE_TABLES = [
+    "kategorien",
+    "marken",
+    "marke_kategorien",
+    "sorten",
+    "lager",
+    "lager_eingaenge",
+    "kameraden",
+    "soll_ausstattung",
+    "ausgaben",
+    "waeschen",
+    "bestellliste",
+    "bestell_hinweise",
+]
+
 
 def is_streamlit_cloud() -> bool:
     return bool(os.environ.get("STREAMLIT_SHARING_MODE") or os.environ.get("STREAMLIT_SERVER_HEADLESS"))
@@ -120,7 +135,7 @@ class PgConnWrapper:
         return self._conn.close()
 
 
-def get_conn():
+def get_remote_conn():
     db_url = get_database_url()
     if db_url:
         if not HAS_PSYCOPG2:
@@ -135,10 +150,240 @@ def get_conn():
     return sqlite3.connect(DB_FILE, check_same_thread=False)
 
 
-def read_df(sql: str, conn, params=None) -> pd.DataFrame:
-    if isinstance(conn, PgConnWrapper):
+def create_sqlite_schema(c):
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS kategorien (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS marken (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS marke_kategorien (
+            marke_id INTEGER NOT NULL,
+            kategorie_id INTEGER NOT NULL,
+            PRIMARY KEY (marke_id, kategorie_id),
+            FOREIGN KEY(marke_id) REFERENCES marken(id) ON DELETE CASCADE,
+            FOREIGN KEY(kategorie_id) REFERENCES kategorien(id) ON DELETE CASCADE
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS sorten (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kategorie_id INTEGER NOT NULL,
+            marke_id INTEGER,
+            name TEXT NOT NULL,
+            UNIQUE(kategorie_id, marke_id, name),
+            FOREIGN KEY(kategorie_id) REFERENCES kategorien(id),
+            FOREIGN KEY(marke_id) REFERENCES marken(id)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS lager (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kategorie TEXT NOT NULL,
+            marke TEXT DEFAULT '-',
+            sorte TEXT NOT NULL,
+            groesse TEXT NOT NULL,
+            bestand INTEGER DEFAULT 0,
+            mindestbestand INTEGER DEFAULT 1,
+            UNIQUE(kategorie, marke, sorte, groesse)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS lager_eingaenge (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kategorie TEXT NOT NULL,
+            marke TEXT DEFAULT '-',
+            sorte TEXT NOT NULL,
+            groesse TEXT NOT NULL,
+            menge INTEGER DEFAULT 1,
+            eingebucht_von TEXT DEFAULT '',
+            eingebucht_am TEXT NOT NULL
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS kameraden (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            spindnummer TEXT DEFAULT '',
+            telefonnummer TEXT DEFAULT '',
+            ist_agt INTEGER DEFAULT 0,
+            ist_neu INTEGER DEFAULT 0,
+            eintrittsdatum TEXT DEFAULT '',
+            notiz TEXT DEFAULT ''
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS soll_ausstattung (
+            kategorie_name TEXT PRIMARY KEY,
+            soll_anzahl INTEGER DEFAULT 1,
+            soll_agt INTEGER DEFAULT 1,
+            soll_nicht_agt INTEGER DEFAULT 1,
+            soll_neu INTEGER DEFAULT 0,
+            soll_nach_1_jahr INTEGER DEFAULT 0
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS ausgaben (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kamerad_id INTEGER,
+            lager_id INTEGER,
+            menge INTEGER DEFAULT 1,
+            ausgegeben_am TEXT,
+            ausgegeben_von TEXT DEFAULT '',
+            unterschrift_data TEXT DEFAULT '',
+            zurueckgenommen_am TEXT,
+            zurueckgenommen_von TEXT DEFAULT ''
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS waeschen (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ausgabe_id INTEGER NOT NULL,
+            gewaschen_am TEXT NOT NULL,
+            eingetragen_von TEXT DEFAULT '',
+            bemerkung TEXT DEFAULT ''
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS bestellliste (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kategorie TEXT NOT NULL,
+            marke TEXT DEFAULT '-',
+            sorte TEXT NOT NULL,
+            groesse TEXT NOT NULL,
+            auto_menge INTEGER DEFAULT 0,
+            manuell_menge INTEGER DEFAULT 0,
+            bestellt_menge INTEGER DEFAULT 0,
+            menge INTEGER DEFAULT 1,
+            grund TEXT DEFAULT '',
+            vermerk TEXT DEFAULT '',
+            wf_status TEXT DEFAULT 'offen',
+            an_wf_am TEXT DEFAULT '',
+            an_wf_von TEXT DEFAULT '',
+            erstellt_am TEXT DEFAULT '',
+            UNIQUE(kategorie, marke, sorte, groesse)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS bestell_hinweise (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bestell_id INTEGER NOT NULL,
+            anzahl INTEGER DEFAULT 1,
+            hinweis TEXT NOT NULL,
+            kamerad_id INTEGER,
+            kamerad_name TEXT DEFAULT '',
+            artikel_bezeichnung TEXT DEFAULT '',
+            abgeholt INTEGER DEFAULT 0,
+            abgeholt_am TEXT DEFAULT '',
+            FOREIGN KEY(bestell_id) REFERENCES bestellliste(id) ON DELETE CASCADE
+        )
+    """)
+
+
+# ==========================================
+# IN-MEMORY WORKSPACE (SCHNELLES ARBEITEN OHNE DB-LATENZ)
+# ==========================================
+def load_workspace_from_remote():
+    old_ws = st.session_state.get("workspace_conn")
+    if old_ws is not None:
+        try:
+            old_ws.close()
+        except Exception:
+            pass
+
+    ws_conn = sqlite3.connect(":memory:", check_same_thread=False)
+    create_sqlite_schema(ws_conn)
+
+    remote_conn = get_remote_conn()
+    try:
+        for tbl in WORKSPACE_TABLES:
+            cur = remote_conn.execute(f"SELECT * FROM {tbl}")
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+            if cols and rows:
+                placeholders = ", ".join(["?"] * len(cols))
+                col_list = ", ".join(cols)
+                ws_conn.executemany(
+                    f"INSERT INTO {tbl} ({col_list}) VALUES ({placeholders})",
+                    rows,
+                )
+        ws_conn.commit()
+    finally:
+        remote_conn.close()
+
+    st.session_state["workspace_conn"] = ws_conn
+    st.session_state["workspace_loaded"] = True
+    st.session_state["dirty_actions"] = []
+
+
+def get_workspace_conn() -> sqlite3.Connection:
+    if not st.session_state.get("workspace_loaded") or st.session_state.get("workspace_conn") is None:
+        load_workspace_from_remote()
+    return st.session_state["workspace_conn"]
+
+
+def mark_workspace_dirty(action_label: str = "Änderung"):
+    dirty = st.session_state.setdefault("dirty_actions", [])
+    dirty.append(action_label)
+
+
+def save_workspace_to_remote():
+    ws_conn = get_workspace_conn()
+    remote_conn = get_remote_conn()
+    try:
+        # Kind-Tabellen zuerst leeren, dann Eltern-Tabellen
+        for tbl in reversed(WORKSPACE_TABLES):
+            remote_conn.execute(f"DELETE FROM {tbl}")
+
+        # Eltern-Tabellen zuerst einfügen, dann Kind-Tabellen
+        for tbl in WORKSPACE_TABLES:
+            cur = ws_conn.execute(f"SELECT * FROM {tbl}")
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+            if cols and rows:
+                placeholders = ", ".join(["?"] * len(cols))
+                col_list = ", ".join(cols)
+                remote_conn.executemany(
+                    f"INSERT INTO {tbl} ({col_list}) VALUES ({placeholders})",
+                    rows,
+                )
+
+        if is_postgres():
+            for tbl in WORKSPACE_TABLES:
+                if tbl in ("marke_kategorien", "soll_ausstattung"):
+                    continue
+                remote_conn.execute(
+                    f"""
+                    SELECT setval(
+                        pg_get_serial_sequence('{tbl}', 'id'),
+                        COALESCE((SELECT MAX(id) FROM {tbl}), 1),
+                        (SELECT COUNT(*) > 0 FROM {tbl})
+                    )
+                """
+                )
+
+        remote_conn.commit()
+    except Exception:
+        remote_conn.rollback()
+        raise
+    finally:
+        remote_conn.close()
+
+    st.session_state["dirty_actions"] = []
+
+
+def read_df(sql: str, conn=None, params=None) -> pd.DataFrame:
+    target_conn = conn if conn is not None else get_workspace_conn()
+    if isinstance(target_conn, PgConnWrapper):
         pg_sql = sql.replace("?", "%s")
-        with conn._conn.cursor() as cur:
+        with target_conn._conn.cursor() as cur:
             if params is not None:
                 cur.execute(pg_sql, params)
             else:
@@ -147,33 +392,12 @@ def read_df(sql: str, conn, params=None) -> pd.DataFrame:
             rows = cur.fetchall()
         return pd.DataFrame(rows, columns=cols)
     if params is not None:
-        return pd.read_sql_query(sql, conn, params=params)
-    return pd.read_sql_query(sql, conn)
+        return pd.read_sql_query(sql, target_conn, params=params)
+    return pd.read_sql_query(sql, target_conn)
 
 
-def invalidate_data_cache():
-    st.cache_data.clear()
-
-
-@st.cache_data(ttl=20, show_spinner=False)
-def cached_read_df(sql: str, db_key: str, params_tuple: tuple = ()) -> pd.DataFrame:
-    conn = get_conn()
-    try:
-        p = params_tuple if params_tuple else None
-        return read_df(sql, conn, params=p)
-    finally:
-        conn.close()
-
-
-def query_df(sql: str, params=None, ttl_cache: bool = True) -> pd.DataFrame:
-    if not ttl_cache:
-        conn = get_conn()
-        try:
-            return read_df(sql, conn, params=params)
-        finally:
-            conn.close()
-    p_tuple = tuple(params) if params is not None else ()
-    return cached_read_df(sql, get_database_url(), p_tuple)
+def query_df(sql: str, params=None) -> pd.DataFrame:
+    return read_df(sql, get_workspace_conn(), params=params)
 
 
 def fmt_datum(d_val):
@@ -264,7 +488,7 @@ def parse_spind_list(raw_val) -> list[str]:
 
 @st.cache_resource(show_spinner=False)
 def init_db_once(db_key: str):
-    conn = get_conn()
+    conn = get_remote_conn()
     c = conn.cursor()
 
     if is_postgres():
@@ -466,90 +690,14 @@ def init_db_once(db_key: str):
                 ]:
                     c.execute(f"DROP TABLE IF EXISTS {tbl}")
 
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS kategorien (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS marken (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS marke_kategorien (
-                marke_id INTEGER NOT NULL,
-                kategorie_id INTEGER NOT NULL,
-                PRIMARY KEY (marke_id, kategorie_id),
-                FOREIGN KEY(marke_id) REFERENCES marken(id) ON DELETE CASCADE,
-                FOREIGN KEY(kategorie_id) REFERENCES kategorien(id) ON DELETE CASCADE
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS sorten (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kategorie_id INTEGER NOT NULL,
-                marke_id INTEGER,
-                name TEXT NOT NULL,
-                UNIQUE(kategorie_id, marke_id, name),
-                FOREIGN KEY(kategorie_id) REFERENCES kategorien(id),
-                FOREIGN KEY(marke_id) REFERENCES marken(id)
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS lager (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kategorie TEXT NOT NULL,
-                marke TEXT DEFAULT '-',
-                sorte TEXT NOT NULL,
-                groesse TEXT NOT NULL,
-                bestand INTEGER DEFAULT 0,
-                mindestbestand INTEGER DEFAULT 1,
-                UNIQUE(kategorie, marke, sorte, groesse)
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS lager_eingaenge (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kategorie TEXT NOT NULL,
-                marke TEXT DEFAULT '-',
-                sorte TEXT NOT NULL,
-                groesse TEXT NOT NULL,
-                menge INTEGER DEFAULT 1,
-                eingebucht_von TEXT DEFAULT '',
-                eingebucht_am TEXT NOT NULL
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS kameraden (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                spindnummer TEXT DEFAULT '',
-                telefonnummer TEXT DEFAULT '',
-                ist_agt INTEGER DEFAULT 0,
-                ist_neu INTEGER DEFAULT 0,
-                eintrittsdatum TEXT DEFAULT '',
-                notiz TEXT DEFAULT ''
-            )
-        """)
+        create_sqlite_schema(c)
+
         k_cols = [info[1] for info in c.execute("PRAGMA table_info(kameraden)").fetchall()]
         if "ist_neu" not in k_cols:
             c.execute("ALTER TABLE kameraden ADD COLUMN ist_neu INTEGER DEFAULT 0")
         if "eintrittsdatum" not in k_cols:
             c.execute("ALTER TABLE kameraden ADD COLUMN eintrittsdatum TEXT DEFAULT ''")
 
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS soll_ausstattung (
-                kategorie_name TEXT PRIMARY KEY,
-                soll_anzahl INTEGER DEFAULT 1,
-                soll_agt INTEGER DEFAULT 1,
-                soll_nicht_agt INTEGER DEFAULT 1,
-                soll_neu INTEGER DEFAULT 0,
-                soll_nach_1_jahr INTEGER DEFAULT 0
-            )
-        """)
         s_cols = [info[1] for info in c.execute("PRAGMA table_info(soll_ausstattung)").fetchall()]
         for col_name, col_def in [
             ("soll_agt", "INTEGER DEFAULT 1"),
@@ -560,48 +708,6 @@ def init_db_once(db_key: str):
             if col_name not in s_cols:
                 c.execute(f"ALTER TABLE soll_ausstattung ADD COLUMN {col_name} {col_def}")
 
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS ausgaben (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kamerad_id INTEGER,
-                lager_id INTEGER,
-                menge INTEGER DEFAULT 1,
-                ausgegeben_am TEXT,
-                ausgegeben_von TEXT DEFAULT '',
-                unterschrift_data TEXT DEFAULT '',
-                zurueckgenommen_am TEXT,
-                zurueckgenommen_von TEXT DEFAULT ''
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS waeschen (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ausgabe_id INTEGER NOT NULL,
-                gewaschen_am TEXT NOT NULL,
-                eingetragen_von TEXT DEFAULT '',
-                bemerkung TEXT DEFAULT ''
-            )
-        """)
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS bestellliste (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kategorie TEXT NOT NULL,
-                marke TEXT DEFAULT '-',
-                sorte TEXT NOT NULL,
-                groesse TEXT NOT NULL,
-                auto_menge INTEGER DEFAULT 0,
-                manuell_menge INTEGER DEFAULT 0,
-                bestellt_menge INTEGER DEFAULT 0,
-                menge INTEGER DEFAULT 1,
-                grund TEXT DEFAULT '',
-                vermerk TEXT DEFAULT '',
-                wf_status TEXT DEFAULT 'offen',
-                an_wf_am TEXT DEFAULT '',
-                an_wf_von TEXT DEFAULT '',
-                erstellt_am TEXT DEFAULT '',
-                UNIQUE(kategorie, marke, sorte, groesse)
-            )
-        """)
         b_cols = [info[1] for info in c.execute("PRAGMA table_info(bestellliste)").fetchall()]
         for col_name, col_def in [
             ("wf_status", "TEXT DEFAULT 'offen'"),
@@ -612,20 +718,6 @@ def init_db_once(db_key: str):
             if col_name not in b_cols:
                 c.execute(f"ALTER TABLE bestellliste ADD COLUMN {col_name} {col_def}")
 
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS bestell_hinweise (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                bestell_id INTEGER NOT NULL,
-                anzahl INTEGER DEFAULT 1,
-                hinweis TEXT NOT NULL,
-                kamerad_id INTEGER,
-                kamerad_name TEXT DEFAULT '',
-                artikel_bezeichnung TEXT DEFAULT '',
-                abgeholt INTEGER DEFAULT 0,
-                abgeholt_am TEXT DEFAULT '',
-                FOREIGN KEY(bestell_id) REFERENCES bestellliste(id) ON DELETE CASCADE
-            )
-        """)
         bh_cols = [info[1] for info in c.execute("PRAGMA table_info(bestell_hinweise)").fetchall()]
         for col_name, col_def in [
             ("kamerad_id", "INTEGER"),
@@ -971,7 +1063,7 @@ def sammelausgabe_durchfuehren(conn, kam_id, items, ausgeber_name=""):
         pruefe_mindestbestand_fuer_lager(conn, l_id, notify=True)
 
     conn.commit()
-    invalidate_data_cache()
+    mark_workspace_dirty(f"Ausgabe ({gebuchte_anzahl}x)")
     return gebuchte_anzahl
 
 
@@ -987,7 +1079,7 @@ def rueckgabe_durchfuehren(conn, ausgabe_id, lager_id, rueck_datum, ruecknehmer_
     )
     pruefe_mindestbestand_fuer_lager(conn, lager_id, notify=False)
     conn.commit()
-    invalidate_data_cache()
+    mark_workspace_dirty("Rückgabe")
 
 
 def get_sammelkorb_fuer_kamerad(kam_id):
@@ -1064,8 +1156,8 @@ def render_waschmenue(conn, ausgabe_id, titel_label, current_user, can_log_wash=
                             (int(ausgabe_id), d_str, current_user["anzeigename"], w_bem.strip()),
                         )
                         conn.commit()
-                        invalidate_data_cache()
-                        st.toast(f"🧺 Wäsche für {titel_label} eingetragen!")
+                        mark_workspace_dirty("Wäsche eingetragen")
+                        st.toast(f"🧺 Wäsche für {titel_label} vorgemerkt!")
                         st.rerun()
 
         if df_w.empty:
@@ -1083,7 +1175,7 @@ def render_waschmenue(conn, ausgabe_id, titel_label, current_user, can_log_wash=
                     if wl2.button("🗑️", key=f"del_w_{key_ctx}_{w_id}", help="Wascheintrag löschen"):
                         conn.execute("DELETE FROM waeschen WHERE id = ?", (w_id,))
                         conn.commit()
-                        invalidate_data_cache()
+                        mark_workspace_dirty("Wäsche gelöscht")
                         st.rerun()
                 else:
                     st.write(f"**{nr_w}.** {fmt_datum(w_row['gewaschen_am'])}{wer_txt}{bem_txt}")
@@ -1167,7 +1259,7 @@ def verschiebe_bestellungen_an_wf(conn, user_anzeigename: str, wf_datum_str: str
             (d_wf, user_anzeigename, int(m_val or 0), int(m_val or 0), int(b_id)),
         )
     conn.commit()
-    invalidate_data_cache()
+    mark_workspace_dirty("Bestellung an WF")
     return len(rows)
 
 
@@ -1317,9 +1409,8 @@ def render_druck_widget(df_best, current_user=None, can_edit_best=False):
             type="primary",
             key="move_printed_to_wf_btn",
         ):
-            conn = get_conn()
-            moved = verschiebe_bestellungen_an_wf(conn, current_user["anzeigename"])
-            conn.close()
+            ws_conn = get_workspace_conn()
+            moved = verschiebe_bestellungen_an_wf(ws_conn, current_user["anzeigename"])
             if moved > 0:
                 st.success(f"{moved} Position(en) mit Datum ({fmt_datum(date.today())}) in 'An Wehrführer gegeben' verschoben!")
             else:
@@ -1336,9 +1427,8 @@ def render_druck_widget(df_best, current_user=None, can_edit_best=False):
         will_open = not st.session_state["show_inline_print"]
         st.session_state["show_inline_print"] = will_open
         if will_open and can_edit_best and current_user is not None:
-            conn = get_conn()
-            moved = verschiebe_bestellungen_an_wf(conn, current_user["anzeigename"])
-            conn.close()
+            ws_conn = get_workspace_conn()
+            moved = verschiebe_bestellungen_an_wf(ws_conn, current_user["anzeigename"])
             if moved > 0:
                 st.toast(f"📋 {moved} Position(en) automatisch mit Datum ({fmt_datum(date.today())}) an Wehrführer verschoben.")
         st.rerun()
@@ -1355,7 +1445,7 @@ def lade_aktuellen_user():
     if cached_u and int(cached_u.get("id", -1)) == int(uid):
         return cached_u
 
-    conn = get_conn()
+    conn = get_remote_conn()
     try:
         row = conn.execute(
             """
@@ -1430,7 +1520,7 @@ if current_user is None:
                     mins, secs = divmod(rem_lock, 60)
                     st.error(f"Zu viele Fehlversuche. Bitte {mins}m {secs:02d}s warten.")
                 else:
-                    conn = get_conn()
+                    conn = get_remote_conn()
                     try:
                         u_row = conn.execute(
                             "SELECT id, pw_hash, salt, aktiv, COALESCE(letzter_login, '') FROM benutzer WHERE username = ?",
@@ -1459,6 +1549,8 @@ if current_user is None:
                             st.session_state.pop("cached_auth_user", None)
                             st.session_state["vorheriger_login_dieser_session"] = vorheriger_login
                             st.session_state["show_dashboard"] = True
+                            with st.spinner("Lade kompletten Datenbestand in den Arbeitsspeicher..."):
+                                load_workspace_from_remote()
                             st.rerun()
                         else:
                             rem_after = record_failed_login(clean_user)
@@ -1470,9 +1562,7 @@ if current_user is None:
                     finally:
                         conn.close()
 
-        adm_df = query_df("SELECT pw_hash, salt FROM benutzer WHERE username = 'admin'")
-        if not adm_df.empty and verify_password("admin123", adm_df.iloc[0]["pw_hash"], adm_df.iloc[0]["salt"]):
-            st.caption("Erst-Login Admin: Benutzername `admin` · Startpasswort `admin123`")
+        st.caption("Erst-Login Admin (falls noch nicht geändert): `admin` · `admin123`")
     st.stop()
 
 
@@ -1499,7 +1589,7 @@ if current_user["pw_muss_geaendert_werden"]:
                     st.error("Die beiden Passwörter stimmen nicht überein.")
                 else:
                     pw_h, salt_h = hash_password(p_neu1)
-                    conn = get_conn()
+                    conn = get_remote_conn()
                     try:
                         conn.execute(
                             """
@@ -1522,8 +1612,14 @@ if current_user["pw_muss_geaendert_werden"]:
     st.stop()
 
 
+# Sicherstellen, dass Workspace geladen ist (z.B. nach Browser-Refresh)
+if not st.session_state.get("workspace_loaded") or st.session_state.get("workspace_conn") is None:
+    with st.spinner("Lade Datenbestand in deinen Arbeitsbereich..."):
+        load_workspace_from_remote()
+
+
 # ==========================================
-# KOPFZEILE, LIVE-AKTUALISIEREN OHNE LOGOUT, BEREICHSWAHL, MEIN KONTO & LOGOUT
+# KOPFZEILE, SPEICHER-STATUSLEISTE, AKTUALISIEREN, MEIN KONTO & LOGOUT
 # ==========================================
 is_eigener_spind_profil = (not current_user["ist_admin"]) and (current_user.get("spind_scope", "all") == "assigned")
 
@@ -1535,9 +1631,11 @@ bereich_aktiv = head_c2.selectbox(
     label_visibility="collapsed",
 )
 with head_c3:
-    if st.button("🔄 Aktualisieren", help="Daten sofort neu laden, ohne dich abzumelden", width="stretch"):
+    if st.button("🔄 Neu laden", help="Aktuellen Stand frisch aus der Datenbank herunterladen", width="stretch"):
         st.session_state.pop("cached_auth_user", None)
-        invalidate_data_cache()
+        with st.spinner("Lade aktuellen Stand neu..."):
+            load_workspace_from_remote()
+        st.toast("🔄 Daten frisch aus der Datenbank geladen!")
         st.rerun()
     dash_open = st.session_state.get("show_dashboard", False)
     if st.button("🏠 Start-Board" if not dash_open else "✖️ Board zu", width="stretch"):
@@ -1561,11 +1659,39 @@ with head_c4:
         st.session_state["auth_user_id"] = None
         st.session_state.pop("cached_auth_user", None)
         st.session_state["show_mein_konto"] = False
+        st.session_state["workspace_loaded"] = False
+        st.session_state["dirty_actions"] = []
         st.rerun()
 
 
 # ==========================================
-# BEGRÜSSUNGSDASHBOARD (NUR BEI AKTIVEM SHOW_DASHBOARD)
+# ZENTRALE SPEICHERLEISTE (GEBÜNDELTES HOCHLADEN)
+# ==========================================
+dirty_list = st.session_state.get("dirty_actions", [])
+if dirty_list:
+    with st.container(border=True):
+        sc_info, sc_save, sc_discard = st.columns([3.2, 1.8, 1.2])
+        letzte_aktionen = ", ".join(dict.fromkeys(dirty_list[-4:]))
+        sc_info.warning(
+            f"🟡 **{len(dirty_list)} ungespeicherte {'Änderung' if len(dirty_list) == 1 else 'Änderungen'}** "
+            f"im Arbeitsbereich ({letzte_aktionen}) – noch nicht in der Cloud gespeichert!"
+        )
+        if sc_save.button("💾 Jetzt alles in Datenbank speichern", type="primary", width="stretch"):
+            with st.spinner("Speichere alle Änderungen gebündelt in der Datenbank..."):
+                save_workspace_to_remote()
+            st.toast("✅ Alle Änderungen erfolgreich in der Datenbank gespeichert!")
+            st.rerun()
+        if sc_discard.button("↩️ Verwerfen", help="Ungespeicherte Änderungen verwerfen und Stand neu laden", width="stretch"):
+            with st.spinner("Setze Arbeitsbereich zurück..."):
+                load_workspace_from_remote()
+            st.toast("↩️ Änderungen verworfen und Stand neu geladen.")
+            st.rerun()
+else:
+    st.caption("🟢 Alle Änderungen gespeichert · Arbeitsbereich läuft verzögerungsfrei im Arbeitsspeicher.")
+
+
+# ==========================================
+# BEGRÜSSUNGSDASHBOARD
 # ==========================================
 if st.session_state.get("show_dashboard", False):
     df_kam_dash = filter_kameraden_fuer_user(query_df("SELECT * FROM kameraden ORDER BY name"), current_user)
@@ -1687,7 +1813,7 @@ if st.session_state.get("show_mein_konto", False):
                 mein_name_in = st.text_input("Neuer Anzeigename*", value=current_user["anzeigename"])
                 if st.form_submit_button("Anzeigename speichern", type="primary"):
                     if mein_name_in.strip():
-                        conn = get_conn()
+                        conn = get_remote_conn()
                         try:
                             conn.execute(
                                 "UPDATE benutzer SET anzeigename = ? WHERE id = ?",
@@ -1717,7 +1843,7 @@ if st.session_state.get("show_mein_konto", False):
                         st.error("Die beiden neuen Passwörter stimmen nicht überein.")
                     else:
                         pw_h, salt_h = hash_password(neu_pw1_in)
-                        conn = get_conn()
+                        conn = get_remote_conn()
                         try:
                             conn.execute(
                                 "UPDATE benutzer SET pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 0 WHERE id = ?",
@@ -1766,7 +1892,7 @@ if "kameraden" in tab_map:
         )
         can_log_wash = is_eigener_spind_profil or can_manage_spind
         can_delete_wash = can_manage_spind
-        conn = get_conn()
+        ws = get_workspace_conn()
 
         if can_manage_spind:
             with st.expander("➕ Neuen Kameraden anlegen"):
@@ -1781,10 +1907,10 @@ if "kameraden" in tab_map:
                     ist_neu = nc2.checkbox("🌱 Neu / Anwärter (< 1 Jahr)")
                     notiz = nc3.text_input("Notiz (optional)", placeholder="z.B. Hinweise")
 
-                    if st.form_submit_button("Kamerad speichern", type="primary"):
+                    if st.form_submit_button("Kamerad anlegen", type="primary"):
                         if name.strip():
                             eintritt_str = eintritt_in.strftime("%Y-%m-%d") if eintritt_in else ""
-                            conn.execute(
+                            ws.execute(
                                 """
                                 INSERT INTO kameraden (name, spindnummer, telefonnummer, ist_agt, ist_neu, eintrittsdatum, notiz)
                                 VALUES (?, ?, '', ?, ?, ?, ?)
@@ -1798,9 +1924,9 @@ if "kameraden" in tab_map:
                                     notiz.strip(),
                                 ),
                             )
-                            conn.commit()
-                            invalidate_data_cache()
-                            st.success(f"{name} angelegt!")
+                            ws.commit()
+                            mark_workspace_dirty(f"Kamerad: {name.strip()}")
+                            st.toast(f"👤 {name.strip()} angelegt (Speichern nicht vergessen)")
                             st.rerun()
                         else:
                             st.error("Bitte einen Namen eingeben.")
@@ -1861,20 +1987,20 @@ if "kameraden" in tab_map:
                         st.write("")
                         if st.button("🗑️ Löschen", key="del_kam", width="stretch"):
                             kam_del_id = int(kam["id"])
-                            ausg = conn.execute(
+                            ausg = ws.execute(
                                 "SELECT lager_id, menge FROM ausgaben WHERE kamerad_id = ? AND zurueckgenommen_am IS NULL",
                                 (kam_del_id,),
                             ).fetchall()
                             for l_id, m in ausg:
-                                conn.execute(
+                                ws.execute(
                                     "UPDATE lager SET bestand = bestand + ? WHERE id = ?",
                                     (m, l_id),
                                 )
-                                pruefe_mindestbestand_fuer_lager(conn, int(l_id), notify=False)
-                            conn.execute("DELETE FROM ausgaben WHERE kamerad_id = ?", (kam_del_id,))
-                            conn.execute("DELETE FROM kameraden WHERE id = ?", (kam_del_id,))
-                            conn.commit()
-                            invalidate_data_cache()
+                                pruefe_mindestbestand_fuer_lager(ws, int(l_id), notify=False)
+                            ws.execute("DELETE FROM ausgaben WHERE kamerad_id = ?", (kam_del_id,))
+                            ws.execute("DELETE FROM kameraden WHERE id = ?", (kam_del_id,))
+                            ws.commit()
+                            mark_workspace_dirty("Kamerad gelöscht")
                             if "sammelausgabe_korb" in st.session_state:
                                 st.session_state["sammelausgabe_korb"].pop(kam_del_id, None)
                             st.rerun()
@@ -1915,18 +2041,18 @@ if "kameraden" in tab_map:
 
                     sb1, sb2 = st.columns([2.5, 1.2])
                     if sb1.button(
-                        f"✅ Alle {len(sammel_items)} Teile jetzt ausgeben",
+                        f"✅ Alle {len(sammel_items)} Teile in Spind übernehmen",
                         type="primary",
                         width="stretch",
                     ):
                         cnt = sammelausgabe_durchfuehren(
-                            conn,
+                            ws,
                             kam_id,
                             sammel_items,
                             ausgeber_name=current_user["anzeigename"],
                         )
                         st.session_state["sammelausgabe_korb"][int(kam_id)] = []
-                        st.success(f"{cnt} Teile an {kam['name']} ausgegeben (Ausgeber: {current_user['anzeigename']})!")
+                        st.toast(f"✅ {cnt} Teile für {kam['name']} gebucht (oben speichern!)")
                         st.rerun()
                     if sb2.button("Liste leeren", width="stretch"):
                         st.session_state["sammelausgabe_korb"][kam_id] = []
@@ -1952,10 +2078,10 @@ if "kameraden" in tab_map:
                         )
                         e_notiz = en3.text_input("Notiz", value=kam["notiz"] or "")
 
-                        if st.form_submit_button("Änderungen speichern"):
+                        if st.form_submit_button("Änderungen übernehmen"):
                             if e_name.strip():
                                 e_eintritt_str = e_eintritt.strftime("%Y-%m-%d") if e_eintritt else ""
-                                conn.execute(
+                                ws.execute(
                                     """
                                     UPDATE kameraden
                                     SET name = ?, spindnummer = ?, ist_agt = ?, ist_neu = ?, eintrittsdatum = ?, notiz = ?
@@ -1971,9 +2097,8 @@ if "kameraden" in tab_map:
                                         kam_id,
                                     ),
                                 )
-                                conn.commit()
-                                invalidate_data_cache()
-                                st.success("Kameradendaten aktualisiert!")
+                                ws.commit()
+                                mark_workspace_dirty(f"Kamerad geändert: {e_name.strip()}")
                                 st.rerun()
                             else:
                                 st.error("Name darf nicht leer sein.")
@@ -2065,7 +2190,7 @@ if "kameraden" in tab_map:
                                     )
                                     if bc3.button("Rückgabe", key=f"soll_ret_{ausg_id}"):
                                         rueckgabe_durchfuehren(
-                                            conn,
+                                            ws,
                                             ausg_id,
                                             int(b_row["lager_id"]),
                                             ret_dat,
@@ -2079,7 +2204,7 @@ if "kameraden" in tab_map:
                                     )
 
                                 render_waschmenue(
-                                    conn,
+                                    ws,
                                     ausg_id,
                                     item_titel,
                                     current_user,
@@ -2102,13 +2227,13 @@ if "kameraden" in tab_map:
                                 else:
                                     st.caption("Typ/Sorte wählen → Größe & Datum → auf Sammelausgabe vormerken:")
                                     chosen_l_id, chosen_dat = render_typ_und_groesse_ausgabe(
-                                        conn,
+                                        ws,
                                         df_passend,
                                         key_prefix=f"soll_{kam_id}_{kat_n}",
                                         reserviert_map=reserviert_map,
                                     )
                                     if chosen_l_id is not None:
-                                        if add_zu_sammelkorb(conn, kam_id, chosen_l_id, chosen_dat):
+                                        if add_zu_sammelkorb(ws, kam_id, chosen_l_id, chosen_dat):
                                             st.rerun()
 
             else:
@@ -2124,13 +2249,13 @@ if "kameraden" in tab_map:
                         df_pool_kat = df_lager[df_lager["kategorie"] == sel_kat_ausg].copy()
                         st.caption("Typ/Sorte wählen → dahinter Größe & Datum:")
                         chosen_l_id, chosen_dat = render_typ_und_groesse_ausgabe(
-                            conn,
+                            ws,
                             df_pool_kat,
                             key_prefix=f"free_{kam_id}_{sel_kat_ausg}",
                             reserviert_map=reserviert_map,
                         )
                         if chosen_l_id is not None:
-                            if add_zu_sammelkorb(conn, kam_id, chosen_l_id, chosen_dat):
+                            if add_zu_sammelkorb(ws, kam_id, chosen_l_id, chosen_dat):
                                 st.rerun()
 
                 st.markdown("#### 📋 Aktuell im Spind / Besitz")
@@ -2158,7 +2283,7 @@ if "kameraden" in tab_map:
                                 )
                                 if c_btn.button("Rückgabe", key=f"ret_{ausg_id}"):
                                     rueckgabe_durchfuehren(
-                                        conn,
+                                        ws,
                                         ausg_id,
                                         int(row["lager_id"]),
                                         r_dat,
@@ -2172,7 +2297,7 @@ if "kameraden" in tab_map:
                                 )
 
                             render_waschmenue(
-                                conn,
+                                ws,
                                 ausg_id,
                                 item_titel,
                                 current_user,
@@ -2196,7 +2321,7 @@ if "kameraden" in tab_map:
                             f"Zurückgenommen: **{fmt_datum(z_row['zurueckgenommen_am'])}**{rueck_von}_"
                         )
                         render_waschmenue(
-                            conn,
+                            ws,
                             z_ausg_id,
                             f"{z_row['kategorie']} – {z_row['sorte']}",
                             current_user,
@@ -2204,8 +2329,6 @@ if "kameraden" in tab_map:
                             can_delete_wash=False,
                             key_ctx="ret",
                         )
-
-        conn.close()
 
 
 # ==========================================
@@ -2224,7 +2347,7 @@ if "lager" in tab_map:
         if df_l.empty:
             st.info("Noch kein Lagerbestand vorhanden.")
         else:
-            conn = get_conn()
+            ws = get_workspace_conn()
             sub_ansicht = st.radio(
                 "Ansicht wählen:",
                 ["🗂️ Nach Kategorien (Übersicht)", "📋 Gesamtliste & Mehrfachfilter"],
@@ -2308,21 +2431,21 @@ if "lager" in tab_map:
                         width="stretch",
                         key=f"editor_kat_{akt_kat}",
                     )
-                    if st.button("💾 Änderungen in dieser Kategorie speichern", key="save_kat_view"):
+                    if st.button("✅ Änderungen in dieser Kategorie übernehmen", key="save_kat_view"):
                         for _, r in edited_kat_df.iterrows():
                             l_id = int(r["id"])
                             if r["Löschen"]:
-                                conn.execute("DELETE FROM ausgaben WHERE lager_id = ?", (l_id,))
-                                conn.execute("DELETE FROM lager WHERE id = ?", (l_id,))
+                                ws.execute("DELETE FROM ausgaben WHERE lager_id = ?", (l_id,))
+                                ws.execute("DELETE FROM lager WHERE id = ?", (l_id,))
                             else:
-                                conn.execute(
+                                ws.execute(
                                     "UPDATE lager SET bestand = ?, mindestbestand = ? WHERE id = ?",
                                     (int(r["bestand"]), int(r["mindestbestand"]), l_id),
                                 )
-                                pruefe_mindestbestand_fuer_lager(conn, l_id, notify=False)
-                        conn.commit()
-                        invalidate_data_cache()
-                        st.success(f"Bestand für '{akt_kat}' gespeichert!")
+                                pruefe_mindestbestand_fuer_lager(ws, l_id, notify=False)
+                        ws.commit()
+                        mark_workspace_dirty(f"Lager: {akt_kat}")
+                        st.toast(f"Bestand für '{akt_kat}' übernommen (oben speichern!)")
                         st.rerun()
                 else:
                     st.dataframe(
@@ -2376,21 +2499,21 @@ if "lager" in tab_map:
                         hide_index=True,
                         width="stretch",
                     )
-                    if st.button("💾 Änderungen an der Gesamtliste speichern"):
+                    if st.button("✅ Änderungen an der Gesamtliste übernehmen"):
                         for _, r in edited_df.iterrows():
                             l_id = int(r["id"])
                             if r["Löschen"]:
-                                conn.execute("DELETE FROM ausgaben WHERE lager_id = ?", (l_id,))
-                                conn.execute("DELETE FROM lager WHERE id = ?", (l_id,))
+                                ws.execute("DELETE FROM ausgaben WHERE lager_id = ?", (l_id,))
+                                ws.execute("DELETE FROM lager WHERE id = ?", (l_id,))
                             else:
-                                conn.execute(
+                                ws.execute(
                                     "UPDATE lager SET bestand = ?, mindestbestand = ? WHERE id = ?",
                                     (int(r["bestand"]), int(r["mindestbestand"]), l_id),
                                 )
-                                pruefe_mindestbestand_fuer_lager(conn, l_id, notify=False)
-                        conn.commit()
-                        invalidate_data_cache()
-                        st.success("Lagerbestand und Bestellliste aktualisiert!")
+                                pruefe_mindestbestand_fuer_lager(ws, l_id, notify=False)
+                        ws.commit()
+                        mark_workspace_dirty("Lagerliste geändert")
+                        st.toast("Lagerbestand übernommen (oben speichern!)")
                         st.rerun()
                 else:
                     st.dataframe(
@@ -2398,7 +2521,6 @@ if "lager" in tab_map:
                         hide_index=True,
                         width="stretch",
                     )
-            conn.close()
 
 
 # ==========================================
@@ -2466,7 +2588,7 @@ if "einbuchen" in tab_map:
                 anzahl = c2.number_input("Anzahl (wird addiert)", min_value=0, value=1)
                 mindest = c3.number_input("Mindestbestand", min_value=0, value=2)
 
-                if st.form_submit_button("💾 Im Bestand speichern", type="primary"):
+                if st.form_submit_button("➕ In Bestand übernehmen", type="primary"):
                     if sel_mrk_raw == "➕ Neue Marke für diese Kategorie anlegen...":
                         mrk_final = neue_marke_input.strip()
                     elif sel_mrk_raw == "- (Keine Marke)":
@@ -2479,63 +2601,60 @@ if "einbuchen" in tab_map:
                     if not mrk_final or not sorte_final or sorte_final == "➕ Neue Sorte / Typ direkt hier eingeben..." or not groesse.strip():
                         st.error("Bitte Marke, Sorte/Typ und Größe vollständig angeben.")
                     else:
-                        conn = get_conn()
-                        try:
-                            mrk_id = None
-                            if mrk_final != "-":
-                                conn.execute("INSERT INTO marken (name) VALUES (?) ON CONFLICT DO NOTHING", (mrk_final,))
-                                row_m = conn.execute("SELECT id FROM marken WHERE name = ?", (mrk_final,)).fetchone()
-                                if row_m:
-                                    mrk_id = int(row_m[0])
-                                    conn.execute(
-                                        "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
-                                        (mrk_id, kat_id),
-                                    )
-
-                            conn.execute(
-                                "INSERT INTO sorten (kategorie_id, marke_id, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                                (kat_id, mrk_id, sorte_final),
-                            )
-                            conn.execute(
-                                """
-                                INSERT INTO lager (kategorie, marke, sorte, groesse, bestand, mindestbestand)
-                                VALUES (?, ?, ?, ?, ?, ?)
-                                ON CONFLICT(kategorie, marke, sorte, groesse)
-                                DO UPDATE SET bestand = lager.bestand + excluded.bestand,
-                                              mindestbestand = excluded.mindestbestand
-                            """,
-                                (sel_kat, mrk_final, sorte_final, groesse.strip(), int(anzahl), int(mindest)),
-                            )
-                            if int(anzahl) > 0:
-                                conn.execute(
-                                    """
-                                    INSERT INTO lager_eingaenge (kategorie, marke, sorte, groesse, menge, eingebucht_von, eingebucht_am)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                    (
-                                        sel_kat,
-                                        mrk_final,
-                                        sorte_final,
-                                        groesse.strip(),
-                                        int(anzahl),
-                                        current_user["anzeigename"],
-                                        date.today().strftime("%Y-%m-%d"),
-                                    ),
+                        ws = get_workspace_conn()
+                        mrk_id = None
+                        if mrk_final != "-":
+                            ws.execute("INSERT INTO marken (name) VALUES (?) ON CONFLICT DO NOTHING", (mrk_final,))
+                            row_m = ws.execute("SELECT id FROM marken WHERE name = ?", (mrk_final,)).fetchone()
+                            if row_m:
+                                mrk_id = int(row_m[0])
+                                ws.execute(
+                                    "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                                    (mrk_id, kat_id),
                                 )
-                                markiere_angekommene_kameraden_artikel(conn, sel_kat, mrk_final, sorte_final, groesse.strip())
 
-                            row_l = conn.execute(
-                                "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
-                                (sel_kat, mrk_final, sorte_final, groesse.strip()),
-                            ).fetchone()
-                            if row_l:
-                                pruefe_mindestbestand_fuer_lager(conn, int(row_l[0]), notify=True)
-                            conn.commit()
-                        finally:
-                            conn.close()
-                        invalidate_data_cache()
+                        ws.execute(
+                            "INSERT INTO sorten (kategorie_id, marke_id, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                            (kat_id, mrk_id, sorte_final),
+                        )
+                        ws.execute(
+                            """
+                            INSERT INTO lager (kategorie, marke, sorte, groesse, bestand, mindestbestand)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(kategorie, marke, sorte, groesse)
+                            DO UPDATE SET bestand = lager.bestand + excluded.bestand,
+                                          mindestbestand = excluded.mindestbestand
+                        """,
+                            (sel_kat, mrk_final, sorte_final, groesse.strip(), int(anzahl), int(mindest)),
+                        )
+                        if int(anzahl) > 0:
+                            ws.execute(
+                                """
+                                INSERT INTO lager_eingaenge (kategorie, marke, sorte, groesse, menge, eingebucht_von, eingebucht_am)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                                (
+                                    sel_kat,
+                                    mrk_final,
+                                    sorte_final,
+                                    groesse.strip(),
+                                    int(anzahl),
+                                    current_user["anzeigename"],
+                                    date.today().strftime("%Y-%m-%d"),
+                                ),
+                            )
+                            markiere_angekommene_kameraden_artikel(ws, sel_kat, mrk_final, sorte_final, groesse.strip())
+
+                        row_l = ws.execute(
+                            "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
+                            (sel_kat, mrk_final, sorte_final, groesse.strip()),
+                        ).fetchone()
+                        if row_l:
+                            pruefe_mindestbestand_fuer_lager(ws, int(row_l[0]), notify=True)
+                        ws.commit()
+                        mark_workspace_dirty(f"Einbuchung: {anzahl}x {sorte_final}")
                         mrk_txt = f"{mrk_final} " if mrk_final != "-" else ""
-                        st.success(f"{anzahl}x {mrk_txt}{sorte_final} (Gr. {groesse.strip()}) gespeichert!")
+                        st.toast(f"➕ {anzahl}x {mrk_txt}{sorte_final} (Gr. {groesse.strip()}) übernommen!")
                         st.rerun()
 
 
@@ -2549,7 +2668,7 @@ if "stammdaten" in tab_map:
             st.caption("🔒 Lesemodus – Du kannst Kategorien, Marken, Sorten und Soll-Ausstattung einsehen, aber nicht ändern.")
 
         st.subheader("🏷️ Eigene Stammdaten verwalten")
-        conn = get_conn()
+        ws = get_workspace_conn()
         col_k, col_m, col_s = st.columns(3)
 
         df_k_all = query_df("SELECT id, name FROM kategorien ORDER BY name")
@@ -2574,9 +2693,9 @@ if "stammdaten" in tab_map:
                     n_kat = st.text_input("Neue Kategorie", placeholder="z.B. Einsatzhosen, Jacken")
                     if st.form_submit_button("Anlegen", width="stretch"):
                         if n_kat.strip():
-                            conn.execute("INSERT INTO kategorien (name) VALUES (?) ON CONFLICT DO NOTHING", (n_kat.strip(),))
-                            conn.commit()
-                            invalidate_data_cache()
+                            ws.execute("INSERT INTO kategorien (name) VALUES (?) ON CONFLICT DO NOTHING", (n_kat.strip(),))
+                            ws.commit()
+                            mark_workspace_dirty(f"Kategorie: {n_kat.strip()}")
                             st.rerun()
 
             with st.expander(f"📋 Kategorien-Liste öffnen ({len(df_k_all)})", expanded=False):
@@ -2589,25 +2708,25 @@ if "stammdaten" in tab_map:
                             c_txt.write(f"• {row['name']}")
                             edit_open = c_edit.button("✏️", key=f"btn_edit_kat_{row['id']}", help="Umbenennen")
                             if c_del.button("🗑️", key=f"del_kat_{row['id']}", help="Kategorie löschen"):
-                                conn.execute("DELETE FROM soll_ausstattung WHERE kategorie_name = ?", (row["name"],))
-                                conn.execute("DELETE FROM marke_kategorien WHERE kategorie_id = ?", (int(row["id"]),))
-                                conn.execute("DELETE FROM sorten WHERE kategorie_id = ?", (int(row["id"]),))
-                                conn.execute("DELETE FROM kategorien WHERE id = ?", (int(row["id"]),))
-                                conn.commit()
-                                invalidate_data_cache()
+                                ws.execute("DELETE FROM soll_ausstattung WHERE kategorie_name = ?", (row["name"],))
+                                ws.execute("DELETE FROM marke_kategorien WHERE kategorie_id = ?", (int(row["id"]),))
+                                ws.execute("DELETE FROM sorten WHERE kategorie_id = ?", (int(row["id"]),))
+                                ws.execute("DELETE FROM kategorien WHERE id = ?", (int(row["id"]),))
+                                ws.commit()
+                                mark_workspace_dirty("Kategorie gelöscht")
                                 st.rerun()
 
                             if st.session_state.get(f"edit_kat_open_{row['id']}") or edit_open:
                                 st.session_state[f"edit_kat_open_{row['id']}"] = True
                                 neu_val = st.text_input("Neuer Name", value=row["name"], key=f"in_kat_{row['id']}")
-                                if st.button("Speichern", key=f"save_kat_{row['id']}"):
+                                if st.button("Übernehmen", key=f"save_kat_{row['id']}"):
                                     if neu_val.strip():
-                                        conn.execute("UPDATE soll_ausstattung SET kategorie_name = ? WHERE kategorie_name = ?", (neu_val.strip(), row["name"]))
-                                        conn.execute("UPDATE lager SET kategorie = ? WHERE kategorie = ?", (neu_val.strip(), row["name"]))
-                                        conn.execute("UPDATE bestellliste SET kategorie = ? WHERE kategorie = ?", (neu_val.strip(), row["name"]))
-                                        conn.execute("UPDATE kategorien SET name = ? WHERE id = ?", (neu_val.strip(), int(row["id"])))
-                                        conn.commit()
-                                        invalidate_data_cache()
+                                        ws.execute("UPDATE soll_ausstattung SET kategorie_name = ? WHERE kategorie_name = ?", (neu_val.strip(), row["name"]))
+                                        ws.execute("UPDATE lager SET kategorie = ? WHERE kategorie = ?", (neu_val.strip(), row["name"]))
+                                        ws.execute("UPDATE bestellliste SET kategorie = ? WHERE kategorie = ?", (neu_val.strip(), row["name"]))
+                                        ws.execute("UPDATE kategorien SET name = ? WHERE id = ?", (neu_val.strip(), int(row["id"])))
+                                        ws.commit()
+                                        mark_workspace_dirty("Kategorie umbenannt")
                                         st.session_state[f"edit_kat_open_{row['id']}"] = False
                                         st.rerun()
                         else:
@@ -2627,22 +2746,22 @@ if "stammdaten" in tab_map:
                             df_k_all["name"].tolist(),
                             placeholder="Kategorien auswählen...",
                         )
-                        if st.form_submit_button("Marke & Zuordnung speichern", width="stretch"):
+                        if st.form_submit_button("Marke & Zuordnung anlegen", width="stretch"):
                             if not n_mrk.strip():
                                 st.error("Bitte einen Markennamen eingeben.")
                             elif not sel_kats_for_mrk:
                                 st.error("Bitte mindestens eine Kategorie auswählen.")
                             else:
-                                conn.execute("INSERT INTO marken (name) VALUES (?) ON CONFLICT DO NOTHING", (n_mrk.strip(),))
-                                m_id = int(conn.execute("SELECT id FROM marken WHERE name = ?", (n_mrk.strip(),)).fetchone()[0])
+                                ws.execute("INSERT INTO marken (name) VALUES (?) ON CONFLICT DO NOTHING", (n_mrk.strip(),))
+                                m_id = int(ws.execute("SELECT id FROM marken WHERE name = ?", (n_mrk.strip(),)).fetchone()[0])
                                 for k_name in sel_kats_for_mrk:
                                     k_id = int(df_k_all[df_k_all["name"] == k_name].iloc[0]["id"])
-                                    conn.execute(
+                                    ws.execute(
                                         "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
                                         (m_id, k_id),
                                     )
-                                conn.commit()
-                                invalidate_data_cache()
+                                ws.commit()
+                                mark_workspace_dirty(f"Marke: {n_mrk.strip()}")
                                 st.rerun()
 
             with st.expander(f"📋 Marken-Liste öffnen ({len(df_m_all)})", expanded=False):
@@ -2662,11 +2781,11 @@ if "stammdaten" in tab_map:
                             c_txt.write(f"• **{row['name']}**  \n  _{kat_badges}_")
                             edit_open = c_edit.button("✏️", key=f"btn_edit_mrk_{m_id}", help="Marke & Kategorien bearbeiten")
                             if c_del.button("🗑️", key=f"del_mrk_{m_id}", help="Marke löschen"):
-                                conn.execute("DELETE FROM marke_kategorien WHERE marke_id = ?", (m_id,))
-                                conn.execute("UPDATE sorten SET marke_id = NULL WHERE marke_id = ?", (m_id,))
-                                conn.execute("DELETE FROM marken WHERE id = ?", (m_id,))
-                                conn.commit()
-                                invalidate_data_cache()
+                                ws.execute("DELETE FROM marke_kategorien WHERE marke_id = ?", (m_id,))
+                                ws.execute("UPDATE sorten SET marke_id = NULL WHERE marke_id = ?", (m_id,))
+                                ws.execute("DELETE FROM marken WHERE id = ?", (m_id,))
+                                ws.commit()
+                                mark_workspace_dirty("Marke gelöscht")
                                 st.rerun()
 
                             if st.session_state.get(f"edit_mrk_open_{m_id}") or edit_open:
@@ -2678,20 +2797,20 @@ if "stammdaten" in tab_map:
                                     default=[k for k in zugeordnete_kats if k in df_k_all["name"].values],
                                     key=f"in_mrk_kats_{m_id}",
                                 )
-                                if st.button("Speichern", key=f"save_mrk_{m_id}"):
+                                if st.button("Übernehmen", key=f"save_mrk_{m_id}"):
                                     if neu_val.strip():
-                                        conn.execute("UPDATE lager SET marke = ? WHERE marke = ?", (neu_val.strip(), row["name"]))
-                                        conn.execute("UPDATE bestellliste SET marke = ? WHERE marke = ?", (neu_val.strip(), row["name"]))
-                                        conn.execute("UPDATE marken SET name = ? WHERE id = ?", (neu_val.strip(), m_id))
-                                        conn.execute("DELETE FROM marke_kategorien WHERE marke_id = ?", (m_id,))
+                                        ws.execute("UPDATE lager SET marke = ? WHERE marke = ?", (neu_val.strip(), row["name"]))
+                                        ws.execute("UPDATE bestellliste SET marke = ? WHERE marke = ?", (neu_val.strip(), row["name"]))
+                                        ws.execute("UPDATE marken SET name = ? WHERE id = ?", (neu_val.strip(), m_id))
+                                        ws.execute("DELETE FROM marke_kategorien WHERE marke_id = ?", (m_id,))
                                         for k_name in neu_kats:
                                             k_id = int(df_k_all[df_k_all["name"] == k_name].iloc[0]["id"])
-                                            conn.execute(
+                                            ws.execute(
                                                 "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
                                                 (m_id, k_id),
                                             )
-                                        conn.commit()
-                                        invalidate_data_cache()
+                                        ws.commit()
+                                        mark_workspace_dirty("Marke geändert")
                                         st.session_state[f"edit_mrk_open_{m_id}"] = False
                                         st.rerun()
                         else:
@@ -2718,12 +2837,12 @@ if "stammdaten" in tab_map:
                                 m_id = None
                                 if s_mrk_name != "Keine feste Marke" and not df_m_for_kat.empty:
                                     m_id = int(df_m_for_kat[df_m_for_kat["name"] == s_mrk_name].iloc[0]["id"])
-                                conn.execute(
+                                ws.execute(
                                     "INSERT INTO sorten (kategorie_id, marke_id, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
                                     (k_id_sel, m_id, s_name.strip()),
                                 )
-                                conn.commit()
-                                invalidate_data_cache()
+                                ws.commit()
+                                mark_workspace_dirty(f"Sorte: {s_name.strip()}")
                                 st.rerun()
 
             with st.expander(f"📋 Sorten / Typen öffnen ({len(df_s_all)})", expanded=False):
@@ -2737,21 +2856,21 @@ if "stammdaten" in tab_map:
                             c_txt.write(f"• **{row['kategorie']}**:{mrk_str} {row['sorte']}")
                             edit_open = c_edit.button("✏️", key=f"btn_edit_sorte_{row['id']}", help="Bearbeiten")
                             if c_del.button("🗑️", key=f"del_sorte_{row['id']}", help="Sorte löschen"):
-                                conn.execute("DELETE FROM sorten WHERE id = ?", (int(row["id"]),))
-                                conn.commit()
-                                invalidate_data_cache()
+                                ws.execute("DELETE FROM sorten WHERE id = ?", (int(row["id"]),))
+                                ws.commit()
+                                mark_workspace_dirty("Sorte gelöscht")
                                 st.rerun()
 
                             if st.session_state.get(f"edit_sorte_open_{row['id']}") or edit_open:
                                 st.session_state[f"edit_sorte_open_{row['id']}"] = True
                                 neu_val = st.text_input("Neue Sorte / Typ", value=row["sorte"], key=f"in_sorte_{row['id']}")
-                                if st.button("Speichern", key=f"save_sorte_{row['id']}"):
+                                if st.button("Übernehmen", key=f"save_sorte_{row['id']}"):
                                     if neu_val.strip():
-                                        conn.execute("UPDATE lager SET sorte = ? WHERE sorte = ?", (neu_val.strip(), row["sorte"]))
-                                        conn.execute("UPDATE bestellliste SET sorte = ? WHERE sorte = ?", (neu_val.strip(), row["sorte"]))
-                                        conn.execute("UPDATE sorten SET name = ? WHERE id = ?", (neu_val.strip(), int(row["id"])))
-                                        conn.commit()
-                                        invalidate_data_cache()
+                                        ws.execute("UPDATE lager SET sorte = ? WHERE sorte = ?", (neu_val.strip(), row["sorte"]))
+                                        ws.execute("UPDATE bestellliste SET sorte = ? WHERE sorte = ?", (neu_val.strip(), row["sorte"]))
+                                        ws.execute("UPDATE sorten SET name = ? WHERE id = ?", (neu_val.strip(), int(row["id"])))
+                                        ws.commit()
+                                        mark_workspace_dirty("Sorte umbenannt")
                                         st.session_state[f"edit_sorte_open_{row['id']}"] = False
                                         st.rerun()
                         else:
@@ -2777,7 +2896,7 @@ if "stammdaten" in tab_map:
                     sc5.write("")
                     if sc5.form_submit_button("Festlegen", width="stretch"):
                         basis_max = max(int(v_agt), int(v_nagt), int(v_neu), int(v_1j), 1)
-                        conn.execute(
+                        ws.execute(
                             """
                             INSERT INTO soll_ausstattung (kategorie_name, soll_anzahl, soll_agt, soll_nicht_agt, soll_neu, soll_nach_1_jahr)
                             VALUES (?, ?, ?, ?, ?, ?)
@@ -2790,8 +2909,8 @@ if "stammdaten" in tab_map:
                         """,
                             (soll_kat_sel, basis_max, int(v_agt), int(v_nagt), int(v_neu), int(v_1j)),
                         )
-                        conn.commit()
-                        invalidate_data_cache()
+                        ws.commit()
+                        mark_workspace_dirty(f"Soll: {soll_kat_sel}")
                         st.rerun()
 
         df_soll_list = query_df("SELECT * FROM soll_ausstattung ORDER BY kategorie_name")
@@ -2815,9 +2934,9 @@ if "stammdaten" in tab_map:
                             n_neu = rc3.number_input("Neu", min_value=0, max_value=20, value=c_neu, key=f"s_neu_{k_nm}")
                             n_1j = rc4.number_input("Ab 1 Jahr", min_value=0, max_value=20, value=c_1j, key=f"s_1j_{k_nm}")
                             rc5.write("")
-                            if rc5.form_submit_button("💾", help="Speichern"):
+                            if rc5.form_submit_button("✅", help="Übernehmen"):
                                 m_max = max(int(n_agt), int(n_nagt), int(n_neu), int(n_1j), 1)
-                                conn.execute(
+                                ws.execute(
                                     """
                                     UPDATE soll_ausstattung
                                     SET soll_anzahl = ?, soll_agt = ?, soll_nicht_agt = ?, soll_neu = ?, soll_nach_1_jahr = ?
@@ -2825,14 +2944,14 @@ if "stammdaten" in tab_map:
                                 """,
                                     (m_max, int(n_agt), int(n_nagt), int(n_neu), int(n_1j), k_nm),
                                 )
-                                conn.commit()
-                                invalidate_data_cache()
+                                ws.commit()
+                                mark_workspace_dirty(f"Soll geändert: {k_nm}")
                                 st.rerun()
                             rc6.write("")
                             if rc6.form_submit_button("🗑️", help="Entfernen"):
-                                conn.execute("DELETE FROM soll_ausstattung WHERE kategorie_name = ?", (k_nm,))
-                                conn.commit()
-                                invalidate_data_cache()
+                                ws.execute("DELETE FROM soll_ausstattung WHERE kategorie_name = ?", (k_nm,))
+                                ws.commit()
+                                mark_workspace_dirty(f"Soll entfernt: {k_nm}")
                                 st.rerun()
                     else:
                         st.write(
@@ -2845,27 +2964,16 @@ if "stammdaten" in tab_map:
             with st.expander("⚠️ Komplette Datenbank auf Null zurücksetzen (nur Admin)"):
                 st.warning("Löscht alle Kategorien, Marken, Sorten, Soll-Vorgaben, Bestände, Kameraden, Ausgaben und Waschhistorien unwiderruflich (Benutzerkonten bleiben erhalten).")
                 if st.button("Alles komplett löschen & neu starten", type="primary"):
-                    for tbl in [
-                        "waeschen",
-                        "ausgaben",
-                        "bestell_hinweise",
-                        "bestellliste",
-                        "lager_eingaenge",
-                        "lager",
-                        "sorten",
-                        "marke_kategorien",
-                        "marken",
-                        "kategorien",
-                        "soll_ausstattung",
-                        "kameraden",
-                    ]:
-                        conn.execute(f"DELETE FROM {tbl}")
-                    conn.commit()
-                    invalidate_data_cache()
+                    conn = get_remote_conn()
+                    try:
+                        for tbl in reversed(WORKSPACE_TABLES):
+                            conn.execute(f"DELETE FROM {tbl}")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    load_workspace_from_remote()
                     st.success("Alles gelöscht! Du startest jetzt komplett bei Null.")
                     st.rerun()
-
-        conn.close()
 
 
 # ==========================================
@@ -2875,7 +2983,7 @@ if "bestellliste" in tab_map:
     with tab_map["bestellliste"]:
         can_edit_best = current_user["ist_admin"] or current_user["perm_bestellliste"] == "edit"
         st.subheader("🛒 Bestellliste & Wehrführer-Übergabe")
-        conn = get_conn()
+        ws = get_workspace_conn()
 
         df_da_banner = query_df(
             """
@@ -2947,7 +3055,7 @@ if "bestellliste" in tab_map:
                             mrk_p = f"{m_val} " if m_val and m_val != "-" else ""
                             art_bez_val = f"{mrk_p}{s_val} ({k_val}, Gr. {gr_val})"
 
-                            existing = conn.execute(
+                            existing = ws.execute(
                                 "SELECT id, auto_menge, manuell_menge FROM bestellliste WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
                                 (k_val, m_val, s_val, gr_val),
                             ).fetchone()
@@ -2957,12 +3065,12 @@ if "bestellliste" in tab_map:
                                 grund_txt = f"Manuell ergänzt ({new_man}x)"
                                 if int(existing[1] or 0) > 0:
                                     grund_txt = f"Mindestbestand ({int(existing[1])}x) + {new_man}x manuell"
-                                conn.execute(
+                                ws.execute(
                                     "UPDATE bestellliste SET manuell_menge = ?, grund = ?, wf_status = 'offen' WHERE id = ?",
                                     (new_man, grund_txt, b_id),
                                 )
                             else:
-                                conn.execute(
+                                ws.execute(
                                     """
                                     INSERT INTO bestellliste (
                                         kategorie, marke, sorte, groesse, auto_menge, manuell_menge, bestellt_menge,
@@ -2981,7 +3089,7 @@ if "bestellliste" in tab_map:
                                     ),
                                 )
                                 b_id = int(
-                                    conn.execute(
+                                    ws.execute(
                                         "SELECT id FROM bestellliste WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
                                         (k_val, m_val, s_val, gr_val),
                                     ).fetchone()[0]
@@ -2989,7 +3097,7 @@ if "bestellliste" in tab_map:
 
                             if k_nm_sel or add_vermerk.strip():
                                 hw_full = add_vermerk.strip() or (f"für {k_nm_sel}" if k_nm_sel else "Vermerk")
-                                conn.execute(
+                                ws.execute(
                                     """
                                     INSERT INTO bestell_hinweise (
                                         bestell_id, anzahl, hinweis, kamerad_id, kamerad_name, artikel_bezeichnung, abgeholt
@@ -2997,10 +3105,9 @@ if "bestellliste" in tab_map:
                                 """,
                                     (b_id, add_cnt, hw_full, k_id_sel, k_nm_sel, art_bez_val),
                                 )
-                            aktualisiere_bestell_summen(conn, b_id)
-                            conn.commit()
-                            invalidate_data_cache()
-                            st.success(f"{add_cnt}x {s_val} (Gr. {gr_val}) zur Bestellliste hinzugefügt!")
+                            aktualisiere_bestell_summen(ws, b_id)
+                            ws.commit()
+                            mark_workspace_dirty(f"Bestellliste: {add_cnt}x {s_val}")
                             st.rerun()
 
         df_best = query_df("SELECT * FROM bestellliste ORDER BY kategorie, sorte, groesse")
@@ -3044,11 +3151,11 @@ if "bestellliste" in tab_map:
                         wf_datum_pick = wf_d1.date_input("Übergabedatum an WF", value=date.today(), key="manual_wf_date")
                         if wf_d2.button("➡️ Offene Liste mit Datum an Wehrführer übergeben", type="primary"):
                             moved = verschiebe_bestellungen_an_wf(
-                                conn,
+                                ws,
                                 current_user["anzeigename"],
                                 wf_datum_pick.strftime("%Y-%m-%d"),
                             )
-                            st.success(f"{moved} Position(en) am {fmt_datum(wf_datum_pick)} an Wehrführer übergeben.")
+                            st.toast(f"{moved} Position(en) an Wehrführer übergeben.")
                             st.rerun()
 
             with t_wf:
@@ -3074,9 +3181,9 @@ if "bestellliste" in tab_map:
                     )
                     if can_edit_best:
                         if st.button("↩️ Positionen zurück in 'Noch nicht an Wehrführer gegeben' holen"):
-                            conn.execute("UPDATE bestellliste SET wf_status = 'offen' WHERE wf_status = 'an_wf'")
-                            conn.commit()
-                            invalidate_data_cache()
+                            ws.execute("UPDATE bestellliste SET wf_status = 'offen' WHERE wf_status = 'an_wf'")
+                            ws.commit()
+                            mark_workspace_dirty("WF-Status zurückgesetzt")
                             st.rerun()
 
             if can_edit_best:
@@ -3102,21 +3209,21 @@ if "bestellliste" in tab_map:
                         hc1.write(f"• **{int(h_r['anzahl'])}x** davon: {h_r['hinweis']}{da_tag}")
                         if int(h_r.get("abgeholt") or 0) == 0:
                             if hc2.button("Als DA markieren", key=f"mark_da_{int(h_r['id'])}"):
-                                conn.execute(
+                                ws.execute(
                                     "UPDATE bestell_hinweise SET abgeholt = 1, abgeholt_am = ? WHERE id = ?",
                                     (date.today().strftime("%Y-%m-%d"), int(h_r["id"])),
                                 )
-                                aktualisiere_bestell_summen(conn, sel_b_id)
-                                conn.commit()
-                                invalidate_data_cache()
+                                aktualisiere_bestell_summen(ws, sel_b_id)
+                                ws.commit()
+                                mark_workspace_dirty("Bestellung als DA markiert")
                                 st.rerun()
                         else:
                             hc2.caption("Eingetroffen")
                         if hc3.button("Entfernen", key=f"del_hw_{int(h_r['id'])}"):
-                            conn.execute("DELETE FROM bestell_hinweise WHERE id = ?", (int(h_r["id"]),))
-                            aktualisiere_bestell_summen(conn, sel_b_id)
-                            conn.commit()
-                            invalidate_data_cache()
+                            ws.execute("DELETE FROM bestell_hinweise WHERE id = ?", (int(h_r["id"]),))
+                            aktualisiere_bestell_summen(ws, sel_b_id)
+                            ws.commit()
+                            mark_workspace_dirty("Bestellhinweis entfernt")
                             st.rerun()
 
                 df_kam_hw = query_df("SELECT id, name FROM kameraden ORDER BY name")
@@ -3130,7 +3237,7 @@ if "bestellliste" in tab_map:
                     hw_kam = hw_c2.selectbox("Kamerad (z.B. Toni)", kam_hw_opts)
                     hw_txt = hw_c3.text_input("Hinweis / Teil*", placeholder="z.B. Hose für Toni")
                     hw_c4.write("")
-                    if hw_c4.form_submit_button("➕ Speichern", width="stretch"):
+                    if hw_c4.form_submit_button("➕ Hinzufügen", width="stretch"):
                         if hw_txt.strip():
                             k_nm_h = "" if hw_kam == "– Kein Kamerad –" else hw_kam
                             k_id_h = None
@@ -3138,7 +3245,7 @@ if "bestellliste" in tab_map:
                                 m_k = df_kam_hw[df_kam_hw["name"] == k_nm_h]
                                 if not m_k.empty:
                                     k_id_h = int(m_k.iloc[0]["id"])
-                            conn.execute(
+                            ws.execute(
                                 """
                                 INSERT INTO bestell_hinweise (
                                     bestell_id, anzahl, hinweis, kamerad_id, kamerad_name, artikel_bezeichnung, abgeholt
@@ -3146,9 +3253,9 @@ if "bestellliste" in tab_map:
                             """,
                                 (sel_b_id, int(hw_anz), hw_txt.strip(), k_id_h, k_nm_h, default_art_bez),
                             )
-                            aktualisiere_bestell_summen(conn, sel_b_id)
-                            conn.commit()
-                            invalidate_data_cache()
+                            aktualisiere_bestell_summen(ws, sel_b_id)
+                            ws.commit()
+                            mark_workspace_dirty("Bestellhinweis hinzugefügt")
                             st.rerun()
                         else:
                             st.error("Bitte einen Hinweis eingeben.")
@@ -3192,32 +3299,26 @@ if "bestellliste" in tab_map:
                             gebuchte_zeilen += 1
                             mrk_val = r["marke"] or "-"
 
-                            existing_l = conn.execute(
+                            existing_l = ws.execute(
                                 "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
                                 (r["kategorie"], mrk_val, r["sorte"], r["groesse"]),
                             ).fetchone()
                             if existing_l:
                                 l_id = int(existing_l[0])
-                                conn.execute(
+                                ws.execute(
                                     "UPDATE lager SET bestand = bestand + ? WHERE id = ?",
                                     (gel_cnt, l_id),
                                 )
                             else:
-                                conn.execute(
+                                ws.execute(
                                     """
                                     INSERT INTO lager (kategorie, marke, sorte, groesse, bestand, mindestbestand)
                                     VALUES (?, ?, ?, ?, ?, 1)
                                 """,
                                     (r["kategorie"], mrk_val, r["sorte"], r["groesse"], gel_cnt),
                                 )
-                                l_id = int(
-                                    conn.execute(
-                                        "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
-                                        (r["kategorie"], mrk_val, r["sorte"], r["groesse"]),
-                                    ).fetchone()[0]
-                                )
 
-                            conn.execute(
+                            ws.execute(
                                 """
                                 INSERT INTO lager_eingaenge (kategorie, marke, sorte, groesse, menge, eingebucht_von, eingebucht_am)
                                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -3233,7 +3334,7 @@ if "bestellliste" in tab_map:
                                 ),
                             )
                             markiere_angekommene_kameraden_artikel(
-                                conn, r["kategorie"], mrk_val, r["sorte"], r["groesse"]
+                                ws, r["kategorie"], mrk_val, r["sorte"], r["groesse"]
                             )
 
                             man_m = int(r["manuell_menge"] or 0)
@@ -3241,44 +3342,43 @@ if "bestellliste" in tab_map:
                             best_m = int(r["bestellt_menge"] or 0)
                             new_best_m = max(0, best_m - gel_cnt)
 
-                            conn.execute(
+                            ws.execute(
                                 "UPDATE bestellliste SET manuell_menge = ?, bestellt_menge = ? WHERE id = ?",
                                 (new_man_m, new_best_m, b_id),
                             )
 
-                            still_exists = conn.execute(
+                            still_exists = ws.execute(
                                 "SELECT id, menge FROM bestellliste WHERE id = ?", (b_id,)
                             ).fetchone()
                             if still_exists:
                                 if rest_note:
                                     offen_rest = int(still_exists[1])
-                                    conn.execute(
+                                    ws.execute(
                                         "INSERT INTO bestell_hinweise (bestell_id, anzahl, hinweis, abgeholt) VALUES (?, ?, ?, 0)",
                                         (b_id, offen_rest, rest_note),
                                     )
-                                aktualisiere_bestell_summen(conn, b_id)
+                                aktualisiere_bestell_summen(ws, b_id)
 
-                        conn.commit()
-                        invalidate_data_cache()
+                        ws.commit()
                         if gebuchte_zeilen > 0:
-                            st.success("Gelieferte Mengen ins Lager übernommen! Eingetroffene Kameraden-Sachen sind jetzt hervorgehoben.")
+                            mark_workspace_dirty("Wareneingang verbucht")
+                            st.toast("Gelieferte Mengen übernommen (oben speichern!)")
                             st.rerun()
                         else:
                             st.info("Keine gelieferte Menge größer 0 eingetragen.")
 
                 if st.button("🗑️ Bestellliste komplett leeren (ohne Bestand zu erhöhen)"):
-                    conn.execute("DELETE FROM bestell_hinweise")
-                    conn.execute("DELETE FROM bestellliste")
-                    conn.commit()
-                    invalidate_data_cache()
+                    ws.execute("DELETE FROM bestell_hinweise")
+                    ws.execute("DELETE FROM bestellliste")
+                    ws.commit()
+                    mark_workspace_dirty("Bestellliste geleert")
                     st.rerun()
             else:
                 st.caption("🔒 Lesemodus – Du kannst die Bestellliste ansehen und drucken, aber nichts ändern.")
-        conn.close()
 
 
 # ==========================================
-# TAB 6: BENUTZER & RECHTE (ADMIN-VERWALTUNG)
+# TAB 6: BENUTZER & RECHTE (ADMIN-VERWALTUNG – DIREKT IN DB)
 # ==========================================
 if "admin" in tab_map:
     with tab_map["admin"]:
@@ -3288,7 +3388,6 @@ if "admin" in tab_map:
             f"(sehen nur ihre zugeordneten Spinde und können dort Wäschen eintragen). "
             f"Passwort-Reset setzt das Konto auf `{RESET_START_PW}` zurück."
         )
-        conn = get_conn()
 
         df_kam_opts = query_df("SELECT id, name, spindnummer FROM kameraden ORDER BY spindnummer, name")
         spind_option_labels = {}
@@ -3361,48 +3460,55 @@ if "admin" in tab_map:
                     elif (not new_is_admin) and new_scope == "assigned" and not new_assigned_spinde:
                         st.error("Bitte mindestens einen Spind auswählen oder 'Alle Spinde (Organisator)' wählen.")
                     else:
-                        exists = conn.execute(
-                            "SELECT id FROM benutzer WHERE username = ?", (new_username.strip(),)
-                        ).fetchone()
-                        if exists:
-                            st.error("Dieser Benutzername existiert bereits.")
-                        else:
-                            pw_h, salt_h = hash_password(new_pw)
-                            final_scope = "all" if new_is_admin else new_scope
-                            final_spinde_json = json.dumps([] if final_scope == "all" else new_assigned_spinde)
-                            if new_is_admin:
-                                p_kam = p_lag = p_ein = p_stm = p_bst = "edit"
-                            conn.execute(
-                                """
-                                INSERT INTO benutzer (
-                                    username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
-                                    perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste,
-                                    spind_scope, erlaubte_spinde
-                                ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                                (
-                                    new_username.strip(),
-                                    new_anzeige.strip(),
-                                    pw_h,
-                                    salt_h,
-                                    1 if new_is_admin else 0,
-                                    p_kam,
-                                    p_lag,
-                                    p_ein,
-                                    p_stm,
-                                    p_bst,
-                                    final_scope,
-                                    final_spinde_json,
-                                ),
-                            )
-                            conn.commit()
-                            invalidate_data_cache()
-                            st.success(f"Benutzer '{new_anzeige.strip()}' angelegt (muss beim ersten Login ein eigenes Passwort vergeben).")
-                            st.rerun()
+                        conn = get_remote_conn()
+                        try:
+                            exists = conn.execute(
+                                "SELECT id FROM benutzer WHERE username = ?", (new_username.strip(),)
+                            ).fetchone()
+                            if exists:
+                                st.error("Dieser Benutzername existiert bereits.")
+                            else:
+                                pw_h, salt_h = hash_password(new_pw)
+                                final_scope = "all" if new_is_admin else new_scope
+                                final_spinde_json = json.dumps([] if final_scope == "all" else new_assigned_spinde)
+                                if new_is_admin:
+                                    p_kam = p_lag = p_ein = p_stm = p_bst = "edit"
+                                conn.execute(
+                                    """
+                                    INSERT INTO benutzer (
+                                        username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
+                                        perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste,
+                                        spind_scope, erlaubte_spinde
+                                    ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                    (
+                                        new_username.strip(),
+                                        new_anzeige.strip(),
+                                        pw_h,
+                                        salt_h,
+                                        1 if new_is_admin else 0,
+                                        p_kam,
+                                        p_lag,
+                                        p_ein,
+                                        p_stm,
+                                        p_bst,
+                                        final_scope,
+                                        final_spinde_json,
+                                    ),
+                                )
+                                conn.commit()
+                                st.success(f"Benutzer '{new_anzeige.strip()}' angelegt (muss beim ersten Login ein eigenes Passwort vergeben).")
+                                st.rerun()
+                        finally:
+                            conn.close()
 
         st.divider()
         st.markdown("#### Bestehende Benutzer, Profile & Spind-Zuordnungen")
-        df_users = query_df("SELECT * FROM benutzer ORDER BY id", ttl_cache=False)
+        r_conn = get_remote_conn()
+        try:
+            df_users = read_df("SELECT * FROM benutzer ORDER BY id", r_conn)
+        finally:
+            r_conn.close()
 
         for _, u_row in df_users.iterrows():
             u_id = int(u_row["id"])
@@ -3492,30 +3598,33 @@ if "admin" in tab_map:
                         else:
                             if ed_admin:
                                 ed_kam = ed_lag = ed_ein = ed_stm = ed_bst = "edit"
-                            conn.execute(
-                                """
-                                UPDATE benutzer
-                                SET ist_admin = ?, aktiv = ?,
-                                    perm_kameraden = ?, perm_lager = ?, perm_einbuchen = ?,
-                                    perm_stammdaten = ?, perm_bestellliste = ?,
-                                    spind_scope = ?, erlaubte_spinde = ?
-                                WHERE id = ?
-                            """,
-                                (
-                                    1 if ed_admin else 0,
-                                    1 if ed_aktiv else 0,
-                                    ed_kam,
-                                    ed_lag,
-                                    ed_ein,
-                                    ed_stm,
-                                    ed_bst,
-                                    final_ed_scope,
-                                    json.dumps([] if final_ed_scope == "all" else ed_spinde),
-                                    u_id,
-                                ),
-                            )
-                            conn.commit()
-                            invalidate_data_cache()
+                            conn = get_remote_conn()
+                            try:
+                                conn.execute(
+                                    """
+                                    UPDATE benutzer
+                                    SET ist_admin = ?, aktiv = ?,
+                                        perm_kameraden = ?, perm_lager = ?, perm_einbuchen = ?,
+                                        perm_stammdaten = ?, perm_bestellliste = ?,
+                                        spind_scope = ?, erlaubte_spinde = ?
+                                    WHERE id = ?
+                                """,
+                                    (
+                                        1 if ed_admin else 0,
+                                        1 if ed_aktiv else 0,
+                                        ed_kam,
+                                        ed_lag,
+                                        ed_ein,
+                                        ed_stm,
+                                        ed_bst,
+                                        final_ed_scope,
+                                        json.dumps([] if final_ed_scope == "all" else ed_spinde),
+                                        u_id,
+                                    ),
+                                )
+                                conn.commit()
+                            finally:
+                                conn.close()
                             st.success("Profil & Rechte gespeichert!")
                             st.rerun()
 
@@ -3523,16 +3632,19 @@ if "admin" in tab_map:
                         f"🔄 Passwort auf '{RESET_START_PW}' zurücksetzen", width="stretch"
                     ):
                         pw_h, salt_h = hash_password(RESET_START_PW)
-                        conn.execute(
-                            """
-                            UPDATE benutzer
-                            SET pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 1
-                            WHERE id = ?
-                        """,
-                            (pw_h, salt_h, u_id),
-                        )
-                        conn.commit()
-                        invalidate_data_cache()
+                        conn = get_remote_conn()
+                        try:
+                            conn.execute(
+                                """
+                                UPDATE benutzer
+                                SET pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 1
+                                WHERE id = ?
+                            """,
+                                (pw_h, salt_h, u_id),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
                         st.success(
                             f"Passwort für '{u_row['anzeigename']}' auf '{RESET_START_PW}' zurückgesetzt. "
                             "Der Benutzer muss beim nächsten Login ein eigenes Passwort vergeben."
@@ -3540,9 +3652,10 @@ if "admin" in tab_map:
                         st.rerun()
 
                     if b_del is not None and b_del.form_submit_button("🗑️ Konto löschen", width="stretch"):
-                        conn.execute("DELETE FROM benutzer WHERE id = ?", (u_id,))
-                        conn.commit()
-                        invalidate_data_cache()
+                        conn = get_remote_conn()
+                        try:
+                            conn.execute("DELETE FROM benutzer WHERE id = ?", (u_id,))
+                            conn.commit()
+                        finally:
+                            conn.close()
                         st.rerun()
-
-        conn.close()
