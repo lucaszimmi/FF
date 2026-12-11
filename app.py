@@ -1,5 +1,6 @@
 import hashlib
 import html
+import json
 import os
 import sqlite3
 import time
@@ -21,11 +22,6 @@ DB_FILE = "kleiderkammer.db"
 RESET_START_PW = "start123"
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_LOCK_SECONDS = 300  # 5 Minuten
-
-_sig_comp = components.declare_component(
-    "sig_pad",
-    path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "sig_component"),
-)
 
 
 def is_streamlit_cloud() -> bool:
@@ -217,6 +213,18 @@ def clear_failed_login(username: str):
         fails.pop(key, None)
 
 
+def parse_spind_list(raw_val) -> list[str]:
+    if not raw_val:
+        return []
+    try:
+        parsed = json.loads(str(raw_val))
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except Exception:
+        pass
+    return [x.strip() for x in str(raw_val).split(",") if x.strip()]
+
+
 def init_db():
     conn = get_conn()
     c = conn.cursor()
@@ -297,6 +305,15 @@ def init_db():
             )
         """)
         c.execute(f"""
+            CREATE TABLE IF NOT EXISTS waeschen (
+                id {pk},
+                ausgabe_id INTEGER NOT NULL,
+                gewaschen_am TEXT NOT NULL,
+                eingetragen_von TEXT DEFAULT '',
+                bemerkung TEXT DEFAULT ''
+            )
+        """)
+        c.execute(f"""
             CREATE TABLE IF NOT EXISTS bestellliste (
                 id {pk},
                 kategorie TEXT NOT NULL,
@@ -335,9 +352,13 @@ def init_db():
                 perm_lager TEXT DEFAULT 'view',
                 perm_einbuchen TEXT DEFAULT 'none',
                 perm_stammdaten TEXT DEFAULT 'none',
-                perm_bestellliste TEXT DEFAULT 'view'
+                perm_bestellliste TEXT DEFAULT 'view',
+                spind_scope TEXT DEFAULT 'all',
+                erlaubte_spinde TEXT DEFAULT '[]'
             )
         """)
+        c.execute("ALTER TABLE benutzer ADD COLUMN IF NOT EXISTS spind_scope TEXT DEFAULT 'all'")
+        c.execute("ALTER TABLE benutzer ADD COLUMN IF NOT EXISTS erlaubte_spinde TEXT DEFAULT '[]'")
     else:
         # SQLite lokaler Fallback
         c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='lager'")
@@ -347,6 +368,7 @@ def init_db():
                 for tbl in [
                     "bewegungen",
                     "artikel_stuecke",
+                    "waeschen",
                     "ausgaben",
                     "bestell_hinweise",
                     "bestellliste",
@@ -432,6 +454,15 @@ def init_db():
             )
         """)
         c.execute("""
+            CREATE TABLE IF NOT EXISTS waeschen (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ausgabe_id INTEGER NOT NULL,
+                gewaschen_am TEXT NOT NULL,
+                eingetragen_von TEXT DEFAULT '',
+                bemerkung TEXT DEFAULT ''
+            )
+        """)
+        c.execute("""
             CREATE TABLE IF NOT EXISTS bestellliste (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 kategorie TEXT NOT NULL,
@@ -470,9 +501,16 @@ def init_db():
                 perm_lager TEXT DEFAULT 'view',
                 perm_einbuchen TEXT DEFAULT 'none',
                 perm_stammdaten TEXT DEFAULT 'none',
-                perm_bestellliste TEXT DEFAULT 'view'
+                perm_bestellliste TEXT DEFAULT 'view',
+                spind_scope TEXT DEFAULT 'all',
+                erlaubte_spinde TEXT DEFAULT '[]'
             )
         """)
+        u_cols = [info[1] for info in c.execute("PRAGMA table_info(benutzer)").fetchall()]
+        if "spind_scope" not in u_cols:
+            c.execute("ALTER TABLE benutzer ADD COLUMN spind_scope TEXT DEFAULT 'all'")
+        if "erlaubte_spinde" not in u_cols:
+            c.execute("ALTER TABLE benutzer ADD COLUMN erlaubte_spinde TEXT DEFAULT '[]'")
 
     user_count = c.execute("SELECT COUNT(*) FROM benutzer").fetchone()[0]
     if user_count == 0:
@@ -481,8 +519,9 @@ def init_db():
             """
             INSERT INTO benutzer (
                 username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
-                perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste
-            ) VALUES (?, ?, ?, ?, 1, 1, 1, 'edit', 'edit', 'edit', 'edit', 'edit')
+                perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste,
+                spind_scope, erlaubte_spinde
+            ) VALUES (?, ?, ?, ?, 1, 1, 1, 'edit', 'edit', 'edit', 'edit', 'edit', 'all', '[]')
         """,
             ("admin", "Administrator", pw_h, salt_h),
         )
@@ -616,7 +655,7 @@ def pruefe_alle_mindestbestaende(conn=None):
         conn.close()
 
 
-def sammelausgabe_durchfuehren(conn, kam_id, items, ausgeber_name="", unterschrift_data=""):
+def sammelausgabe_durchfuehren(conn, kam_id, items, ausgeber_name=""):
     geaenderte_lager_ids = set()
     gebuchte_anzahl = 0
 
@@ -634,9 +673,9 @@ def sammelausgabe_durchfuehren(conn, kam_id, items, ausgeber_name="", unterschri
                 """
                 INSERT INTO ausgaben (
                     kamerad_id, lager_id, menge, ausgegeben_am, ausgegeben_von, unterschrift_data, zurueckgenommen_am, zurueckgenommen_von
-                ) VALUES (?, ?, 1, ?, ?, ?, NULL, '')
+                ) VALUES (?, ?, 1, ?, ?, '', NULL, '')
             """,
-                (kam_id, l_id, d_str, ausgeber_name.strip(), unterschrift_data.strip()),
+                (kam_id, l_id, d_str, ausgeber_name.strip()),
             )
             geaenderte_lager_ids.add(l_id)
             gebuchte_anzahl += 1
@@ -696,67 +735,64 @@ def add_zu_sammelkorb(conn, kam_id, lager_id, ausgabe_datum):
     return True
 
 
-def render_unterschrift_dialog(conn, kam_id, items, current_user):
-    kam_row = conn.execute("SELECT name, spindnummer FROM kameraden WHERE id = ?", (kam_id,)).fetchone()
-    if not kam_row or not items:
-        st.session_state["sammelausgabe_sign_aktiv"] = False
-        return
-
-    kam_name, kam_spind = kam_row
-    ausgeber_txt = current_user["anzeigename"]
-
-    zeilen_md = "\n".join(
-        [f"- **{idx + 1}.** {it['label']} _(Datum: {fmt_datum(it['ausgabe_datum'])})_" for idx, it in enumerate(items)]
+def render_waschmenue(conn, ausgabe_id, titel_label, current_user, can_log_wash=True, can_delete_wash=False, key_ctx="std"):
+    df_w = read_df(
+        """
+        SELECT id, gewaschen_am, COALESCE(eingetragen_von, '') as eingetragen_von, COALESCE(bemerkung, '') as bemerkung
+        FROM waeschen
+        WHERE ausgabe_id = ?
+        ORDER BY gewaschen_am DESC, id DESC
+    """,
+        conn,
+        params=(int(ausgabe_id),),
     )
+    anzahl_w = len(df_w)
+    letztes_w = fmt_datum(df_w.iloc[0]["gewaschen_am"]) if anzahl_w > 0 else "noch nie"
+    exp_label = f"🧺 Waschmenü ({anzahl_w}x gewaschen · zuletzt: {letztes_w})"
 
-    with st.container(border=True):
-        st.subheader(f"✍️ Gemeinsame Empfangsbestätigung ({len(items)} Artikel)")
-        st.info(
-            f"**Empfänger (Kamerad):** {kam_name}"
-            + (f" (Spind {kam_spind})" if kam_spind else "")
-            + f"  |  **Ausgegeben von:** {ausgeber_txt}\n\n"
-            + f"**Ausgegebene Kleidung:**\n{zeilen_md}"
-        )
-
-        sig_val = _sig_comp(key=f"sig_pad_{kam_id}_{len(items)}", default="")
-
-        b_save, b_no_sig, b_cancel = st.columns([2.4, 1.8, 1])
-        if b_save.button(
-            f"✅ Alle {len(items)} Teile mit Unterschrift ausgeben",
-            type="primary",
-            width="stretch",
-        ):
-            if not sig_val or not isinstance(sig_val, str) or not sig_val.startswith("data:image/png;base64,"):
-                st.error("Bitte zuerst oben unterschreiben (und ggf. auf 'Unterschrift übernehmen' tippen).")
-            else:
-                cnt = sammelausgabe_durchfuehren(
-                    conn,
-                    kam_id,
-                    items,
-                    ausgeber_name=ausgeber_txt,
-                    unterschrift_data=sig_val,
+    with st.expander(exp_label, expanded=False):
+        if can_log_wash:
+            with st.form(f"wash_form_{key_ctx}_{ausgabe_id}", clear_on_submit=True):
+                wc1, wc2, wc3 = st.columns([1.4, 2.5, 1.3])
+                w_dat = wc1.date_input(
+                    "Waschdatum",
+                    value=date.today(),
+                    key=f"w_dat_{key_ctx}_{ausgabe_id}",
                 )
-                st.session_state["sammelausgabe_korb"][int(kam_id)] = []
-                st.session_state["sammelausgabe_sign_aktiv"] = False
-                st.success(f"{cnt} Teile an {kam_name} mit gemeinsamer Unterschrift ausgegeben (Ausgeber: {ausgeber_txt})!")
-                st.rerun()
+                w_bem = wc2.text_input(
+                    "Bemerkung (optional)",
+                    placeholder="z.B. 60 °C / Imprägniert",
+                    key=f"w_bem_{key_ctx}_{ausgabe_id}",
+                )
+                wc3.write("")
+                if wc3.form_submit_button("➕ Wäsche eintragen", type="primary", width="stretch"):
+                    d_str = w_dat.strftime("%Y-%m-%d") if hasattr(w_dat, "strftime") else str(w_dat)[:10]
+                    conn.execute(
+                        "INSERT INTO waeschen (ausgabe_id, gewaschen_am, eingetragen_von, bemerkung) VALUES (?, ?, ?, ?)",
+                        (int(ausgabe_id), d_str, current_user["anzeigename"], w_bem.strip()),
+                    )
+                    conn.commit()
+                    st.toast(f"🧺 Wäsche für {titel_label} eingetragen!")
+                    st.rerun()
 
-        if b_no_sig.button("Ohne Unterschrift buchen", width="stretch"):
-            cnt = sammelausgabe_durchfuehren(
-                conn,
-                kam_id,
-                items,
-                ausgeber_name=ausgeber_txt,
-                unterschrift_data="",
-            )
-            st.session_state["sammelausgabe_korb"][int(kam_id)] = []
-            st.session_state["sammelausgabe_sign_aktiv"] = False
-            st.success(f"{cnt} Teile an {kam_name} ausgegeben (Ausgeber: {ausgeber_txt}).")
-            st.rerun()
-
-        if b_cancel.button("Zurück", width="stretch"):
-            st.session_state["sammelausgabe_sign_aktiv"] = False
-            st.rerun()
+        if df_w.empty:
+            st.caption("Für dieses Teil wurde bisher noch keine Wäsche eingetragen.")
+        else:
+            st.markdown(f"**Waschhistorie ({anzahl_w}x insgesamt):**")
+            for idx_w, w_row in df_w.iterrows():
+                nr_w = anzahl_w - idx_w
+                w_id = int(w_row["id"])
+                wer_txt = f" · eingetragen von **{w_row['eingetragen_von']}**" if w_row["eingetragen_von"] else ""
+                bem_txt = f" — _{w_row['bemerkung']}_" if w_row["bemerkung"] else ""
+                if can_delete_wash:
+                    wl1, wl2 = st.columns([5, 1])
+                    wl1.write(f"**{nr_w}.** {fmt_datum(w_row['gewaschen_am'])}{wer_txt}{bem_txt}")
+                    if wl2.button("🗑️", key=f"del_w_{key_ctx}_{w_id}", help="Wascheintrag löschen"):
+                        conn.execute("DELETE FROM waeschen WHERE id = ?", (w_id,))
+                        conn.commit()
+                        st.rerun()
+                else:
+                    st.write(f"**{nr_w}.** {fmt_datum(w_row['gewaschen_am'])}{wer_txt}{bem_txt}")
 
 
 def render_typ_und_groesse_ausgabe(conn, df_pool, key_prefix, ausgabe_datum_default=None, reserviert_map=None):
@@ -979,7 +1015,8 @@ def lade_aktuellen_user():
     row = conn.execute(
         """
         SELECT id, username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
-               perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste
+               perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste,
+               COALESCE(spind_scope, 'all'), COALESCE(erlaubte_spinde, '[]')
         FROM benutzer WHERE id = ?
     """,
         (int(uid),),
@@ -1001,7 +1038,24 @@ def lade_aktuellen_user():
         "perm_einbuchen": row[10],
         "perm_stammdaten": row[11],
         "perm_bestellliste": row[12],
+        "spind_scope": row[13] or "all",
+        "erlaubte_spinde": parse_spind_list(row[14]),
     }
+
+
+def filter_kameraden_fuer_user(df_kam: pd.DataFrame, user: dict) -> pd.DataFrame:
+    if user["ist_admin"] or user.get("spind_scope", "all") == "all":
+        return df_kam
+    erlaubte = set(user.get("erlaubte_spinde", []))
+    if not erlaubte or df_kam.empty:
+        return df_kam.iloc[0:0]
+
+    def darf_sehen(row) -> bool:
+        sp = str(row.get("spindnummer") or "").strip()
+        kid = str(int(row["id"]))
+        return (sp and sp in erlaubte) or (f"kam:{kid}" in erlaubte)
+
+    return df_kam[df_kam.apply(darf_sehen, axis=1)].copy()
 
 
 # ==========================================
@@ -1106,6 +1160,8 @@ if current_user["pw_muss_geaendert_werden"]:
 # ==========================================
 # KOPFZEILE, BEREICHSWAHL, MEIN KONTO & LOGOUT
 # ==========================================
+is_eigener_spind_profil = (not current_user["ist_admin"]) and (current_user.get("spind_scope", "all") == "assigned")
+
 head_c1, head_c2, head_c3 = st.columns([3, 1.4, 1.7])
 head_c1.title("🚒 Feuerwehr Verwaltung")
 bereich_aktiv = head_c2.selectbox(
@@ -1114,7 +1170,13 @@ bereich_aktiv = head_c2.selectbox(
     label_visibility="collapsed",
 )
 with head_c3:
-    rolle_badge = "👑 Admin" if current_user["ist_admin"] else "👤 Benutzer"
+    if current_user["ist_admin"]:
+        rolle_badge = "👑 Admin"
+    elif is_eigener_spind_profil:
+        sp_txt = ", ".join([s for s in current_user["erlaubte_spinde"] if not s.startswith("kam:")])
+        rolle_badge = f"🪪 Mein Spind ({sp_txt})" if sp_txt else "🪪 Mein Spind"
+    else:
+        rolle_badge = "📋 Organisator"
     st.write(f"**{current_user['anzeigename']}** (`{current_user['username']}`) · {rolle_badge}")
     hc_a, hc_b = st.columns(2)
     if hc_a.button("⚙️ Mein Konto", width="stretch"):
@@ -1176,18 +1238,21 @@ if st.session_state.get("show_mein_konto", False):
 
 
 sichtbare_tabs = []
-if current_user["ist_admin"] or current_user["perm_kameraden"] != "none":
-    sichtbare_tabs.append(("kameraden", "👤 Kameraden & Ausgabe"))
-if current_user["ist_admin"] or current_user["perm_lager"] != "none":
-    sichtbare_tabs.append(("lager", "📦 Lagerbestand"))
-if current_user["ist_admin"] or current_user["perm_einbuchen"] == "edit":
-    sichtbare_tabs.append(("einbuchen", "➕ Bestand einbuchen"))
-if current_user["ist_admin"] or current_user["perm_stammdaten"] != "none":
-    sichtbare_tabs.append(("stammdaten", "🏷️ Kategorien, Marken & Sorten"))
-if current_user["ist_admin"] or current_user["perm_bestellliste"] != "none":
-    sichtbare_tabs.append(("bestellliste", "🛒 Bestellliste"))
-if current_user["ist_admin"]:
-    sichtbare_tabs.append(("admin", "🔐 Benutzer & Rechte"))
+if is_eigener_spind_profil:
+    sichtbare_tabs.append(("kameraden", "🪪 Mein Spind & Wäschen"))
+else:
+    if current_user["ist_admin"] or current_user["perm_kameraden"] != "none":
+        sichtbare_tabs.append(("kameraden", "👤 Kameraden & Ausgabe"))
+    if current_user["ist_admin"] or current_user["perm_lager"] != "none":
+        sichtbare_tabs.append(("lager", "📦 Lagerbestand"))
+    if current_user["ist_admin"] or current_user["perm_einbuchen"] == "edit":
+        sichtbare_tabs.append(("einbuchen", "➕ Bestand einbuchen"))
+    if current_user["ist_admin"] or current_user["perm_stammdaten"] != "none":
+        sichtbare_tabs.append(("stammdaten", "🏷️ Kategorien, Marken & Sorten"))
+    if current_user["ist_admin"] or current_user["perm_bestellliste"] != "none":
+        sichtbare_tabs.append(("bestellliste", "🛒 Bestellliste"))
+    if current_user["ist_admin"]:
+        sichtbare_tabs.append(("admin", "🔐 Benutzer & Rechte"))
 
 if not sichtbare_tabs:
     st.warning("Für dein Konto sind aktuell keine Bereiche freigeschaltet. Bitte wende dich an den Administrator.")
@@ -1198,14 +1263,18 @@ tab_map = {key: tab_objs[idx] for idx, (key, _) in enumerate(sichtbare_tabs)}
 
 
 # ==========================================
-# TAB 1: KAMERADEN, SOLL/IST, SAMMELAUSGABE & UNTERSCHRIFT
+# TAB 1: KAMERADEN / MEIN SPIND, SOLL/IST, SAMMELAUSGABE & WASCHMENÜ
 # ==========================================
 if "kameraden" in tab_map:
     with tab_map["kameraden"]:
-        can_edit_kam = current_user["ist_admin"] or current_user["perm_kameraden"] == "edit"
+        can_manage_spind = (not is_eigener_spind_profil) and (
+            current_user["ist_admin"] or current_user["perm_kameraden"] == "edit"
+        )
+        can_log_wash = is_eigener_spind_profil or can_manage_spind
+        can_delete_wash = can_manage_spind
         conn = get_conn()
 
-        if can_edit_kam:
+        if can_manage_spind:
             with st.expander("➕ Neuen Kameraden anlegen"):
                 with st.form("neuer_kamerad", clear_on_submit=True):
                     fc1, fc2, fc3 = st.columns([2, 1, 1])
@@ -1234,59 +1303,74 @@ if "kameraden" in tab_map:
                             st.rerun()
                         else:
                             st.error("Bitte einen Namen eingeben.")
+        elif is_eigener_spind_profil:
+            st.caption("🪪 Persönliche Spindansicht – Hier siehst du deine zugewiesene Kleidung und kannst Wäschen eintragen.")
         else:
             st.caption("🔒 Lesemodus – Du kannst Kameraden und ihre Ausstattung einsehen, aber nichts ändern.")
 
-        df_kam = read_df("SELECT * FROM kameraden ORDER BY name", conn)
+        df_kam_all = read_df("SELECT * FROM kameraden ORDER BY name", conn)
+        df_kam = filter_kameraden_fuer_user(df_kam_all, current_user)
 
         if df_kam.empty:
-            st.info("Noch keine Kameraden angelegt.")
-        else:
-            s_col, k_col, d_col = st.columns([2, 3, 1])
-            such_kam = s_col.text_input("🔍 Suche (Name / Spind)", placeholder="Name oder Spind...")
-
-            if such_kam.strip():
-                q = such_kam.strip().lower()
-                df_kam_filtered = df_kam[
-                    df_kam["name"].str.lower().str.contains(q, na=False)
-                    | df_kam["spindnummer"].fillna("").str.lower().str.contains(q, na=False)
-                ]
-                if df_kam_filtered.empty:
-                    df_kam_filtered = df_kam
+            if is_eigener_spind_profil:
+                st.warning("Deinem Benutzerkonto ist aktuell noch kein vorhandener Spind zugeordnet. Bitte wende dich an einen Organisator.")
             else:
-                df_kam_filtered = df_kam
-
+                st.info("Noch keine Kameraden angelegt.")
+        else:
             def format_kam_label(r):
                 agt_badge = "  🔥 AGT" if int(r.get("ist_agt") or 0) == 1 else ""
                 spind_txt = f" (Spind {r['spindnummer']})" if r.get("spindnummer") else ""
                 return f"{r['name']}{spind_txt}{agt_badge}"
 
-            kam_labels = [format_kam_label(r) for _, r in df_kam_filtered.iterrows()]
-            auswahl_label = k_col.selectbox("Kamerad auswählen", kam_labels)
-            kam = df_kam_filtered.iloc[kam_labels.index(auswahl_label)]
+            if is_eigener_spind_profil:
+                if len(df_kam) == 1:
+                    kam = df_kam.iloc[0]
+                else:
+                    kam_labels = [format_kam_label(r) for _, r in df_kam.iterrows()]
+                    auswahl_label = st.selectbox("Zugeordneter Spind", kam_labels)
+                    kam = df_kam.iloc[kam_labels.index(auswahl_label)]
+            else:
+                s_col, k_col, d_col = st.columns([2, 3, 1])
+                such_kam = s_col.text_input("🔍 Suche (Name / Spind)", placeholder="Name oder Spind...")
+
+                if such_kam.strip():
+                    q = such_kam.strip().lower()
+                    df_kam_filtered = df_kam[
+                        df_kam["name"].str.lower().str.contains(q, na=False)
+                        | df_kam["spindnummer"].fillna("").str.lower().str.contains(q, na=False)
+                    ]
+                    if df_kam_filtered.empty:
+                        df_kam_filtered = df_kam
+                else:
+                    df_kam_filtered = df_kam
+
+                kam_labels = [format_kam_label(r) for _, r in df_kam_filtered.iterrows()]
+                auswahl_label = k_col.selectbox("Kamerad auswählen", kam_labels)
+                kam = df_kam_filtered.iloc[kam_labels.index(auswahl_label)]
+
+                if can_manage_spind:
+                    with d_col:
+                        st.write("")
+                        if st.button("🗑️ Löschen", key="del_kam", width="stretch"):
+                            kam_del_id = int(kam["id"])
+                            ausg = conn.execute(
+                                "SELECT lager_id, menge FROM ausgaben WHERE kamerad_id = ? AND zurueckgenommen_am IS NULL",
+                                (kam_del_id,),
+                            ).fetchall()
+                            for l_id, m in ausg:
+                                conn.execute(
+                                    "UPDATE lager SET bestand = bestand + ? WHERE id = ?",
+                                    (m, l_id),
+                                )
+                                pruefe_mindestbestand_fuer_lager(conn, int(l_id), notify=False)
+                            conn.execute("DELETE FROM ausgaben WHERE kamerad_id = ?", (kam_del_id,))
+                            conn.execute("DELETE FROM kameraden WHERE id = ?", (kam_del_id,))
+                            conn.commit()
+                            if "sammelausgabe_korb" in st.session_state:
+                                st.session_state["sammelausgabe_korb"].pop(kam_del_id, None)
+                            st.rerun()
+
             kam_id = int(kam["id"])
-
-            if can_edit_kam:
-                with d_col:
-                    st.write("")
-                    if st.button("🗑️ Löschen", key="del_kam", width="stretch"):
-                        ausg = conn.execute(
-                            "SELECT lager_id, menge FROM ausgaben WHERE kamerad_id = ? AND zurueckgenommen_am IS NULL",
-                            (kam_id,),
-                        ).fetchall()
-                        for l_id, m in ausg:
-                            conn.execute(
-                                "UPDATE lager SET bestand = bestand + ? WHERE id = ?",
-                                (m, l_id),
-                            )
-                            pruefe_mindestbestand_fuer_lager(conn, int(l_id), notify=False)
-                        conn.execute("DELETE FROM ausgaben WHERE kamerad_id = ?", (kam_id,))
-                        conn.execute("DELETE FROM kameraden WHERE id = ?", (kam_id,))
-                        conn.commit()
-                        if "sammelausgabe_korb" in st.session_state:
-                            st.session_state["sammelausgabe_korb"].pop(kam_id, None)
-                        st.rerun()
-
             agt_badge_txt = "  🔥 **AGT**" if int(kam.get("ist_agt") or 0) == 1 else ""
             st.info(
                 f"**{kam['name']}**{agt_badge_txt}  |  "
@@ -1301,33 +1385,36 @@ if "kameraden" in tab_map:
                 l_id = int(it["lager_id"])
                 reserviert_map[l_id] = reserviert_map.get(l_id, 0) + 1
 
-            if can_edit_kam and sammel_items:
-                if st.session_state.get("sammelausgabe_sign_aktiv", False):
-                    render_unterschrift_dialog(conn, kam_id, sammel_items, current_user)
-                else:
-                    with st.container(border=True):
-                        st.markdown(f"#### 🛒 Vorgemerkte Sammelausgabe ({len(sammel_items)} {'Teil' if len(sammel_items) == 1 else 'Teile'})")
-                        for idx, it in enumerate(sammel_items):
-                            ic1, ic2 = st.columns([5, 1])
-                            ic1.write(f"• **{it['label']}** _(Datum: {fmt_datum(it['ausgabe_datum'])})_")
-                            if ic2.button("Entfernen", key=f"rem_sammel_{kam_id}_{idx}"):
-                                st.session_state["sammelausgabe_korb"][kam_id].pop(idx)
-                                st.rerun()
-
-                        sb1, sb2 = st.columns([2.5, 1.2])
-                        if sb1.button(
-                            f"✍️ Jetzt alle {len(sammel_items)} Teile gemeinsam unterschreiben & ausgeben",
-                            type="primary",
-                            width="stretch",
-                        ):
-                            st.session_state["sammelausgabe_sign_aktiv"] = True
-                            st.rerun()
-                        if sb2.button("Liste leeren", width="stretch"):
-                            st.session_state["sammelausgabe_korb"][kam_id] = []
-                            st.session_state["sammelausgabe_sign_aktiv"] = False
+            if can_manage_spind and sammel_items:
+                with st.container(border=True):
+                    st.markdown(f"#### 🛒 Vorgemerkte Sammelausgabe ({len(sammel_items)} {'Teil' if len(sammel_items) == 1 else 'Teile'})")
+                    for idx, it in enumerate(sammel_items):
+                        ic1, ic2 = st.columns([5, 1])
+                        ic1.write(f"• **{it['label']}** _(Datum: {fmt_datum(it['ausgabe_datum'])})_")
+                        if ic2.button("Entfernen", key=f"rem_sammel_{kam_id}_{idx}"):
+                            st.session_state["sammelausgabe_korb"][kam_id].pop(idx)
                             st.rerun()
 
-            if can_edit_kam:
+                    sb1, sb2 = st.columns([2.5, 1.2])
+                    if sb1.button(
+                        f"✅ Alle {len(sammel_items)} Teile jetzt ausgeben",
+                        type="primary",
+                        width="stretch",
+                    ):
+                        cnt = sammelausgabe_durchfuehren(
+                            conn,
+                            kam_id,
+                            sammel_items,
+                            ausgeber_name=current_user["anzeigename"],
+                        )
+                        st.session_state["sammelausgabe_korb"][int(kam_id)] = []
+                        st.success(f"{cnt} Teile an {kam['name']} ausgegeben (Ausgeber: {current_user['anzeigename']})!")
+                        st.rerun()
+                    if sb2.button("Liste leeren", width="stretch"):
+                        st.session_state["sammelausgabe_korb"][kam_id] = []
+                        st.rerun()
+
+            if can_manage_spind:
                 with st.expander("✏️ Kameradendaten bearbeiten"):
                     with st.form(f"edit_kam_{kam_id}"):
                         ec1, ec2, ec3 = st.columns([2, 1, 1])
@@ -1368,8 +1455,7 @@ if "kameraden" in tab_map:
             df_besitz_aktuell = read_df(
                 """
                 SELECT a.id as ausgabe_id, l.id as lager_id, l.kategorie, l.marke, l.sorte, l.groesse,
-                       a.menge, a.ausgegeben_am, COALESCE(a.ausgegeben_von, '') as ausgegeben_von,
-                       COALESCE(a.unterschrift_data, '') as unterschrift_data
+                       a.menge, a.ausgegeben_am, COALESCE(a.ausgegeben_von, '') as ausgegeben_von
                 FROM ausgaben a
                 JOIN lager l ON a.lager_id = l.id
                 WHERE a.kamerad_id = ? AND a.zurueckgenommen_am IS NULL
@@ -1383,7 +1469,6 @@ if "kameraden" in tab_map:
                 """
                 SELECT a.id as ausgabe_id, l.kategorie, l.marke, l.sorte, l.groesse,
                        a.menge, a.ausgegeben_am, COALESCE(a.ausgegeben_von, '') as ausgegeben_von,
-                       COALESCE(a.unterschrift_data, '') as unterschrift_data,
                        a.zurueckgenommen_am, COALESCE(a.zurueckgenommen_von, '') as zurueckgenommen_von
                 FROM ausgaben a
                 JOIN lager l ON a.lager_id = l.id
@@ -1394,13 +1479,16 @@ if "kameraden" in tab_map:
                 params=(kam_id,),
             )
 
-            bereich_modus = st.radio(
-                "Bereich:",
-                ["🎯 Soll / Ist (Einkleidung)", "📦 Freie Ausgabe & Historie"],
-                horizontal=True,
-                label_visibility="collapsed",
-            )
-            st.divider()
+            if is_eigener_spind_profil:
+                bereich_modus = "📦 Freie Ausgabe & Historie"
+            else:
+                bereich_modus = st.radio(
+                    "Bereich:",
+                    ["🎯 Soll / Ist (Einkleidung)", "📦 Freie Ausgabe & Historie"],
+                    horizontal=True,
+                    label_visibility="collapsed",
+                )
+                st.divider()
 
             if bereich_modus == "🎯 Soll / Ist (Einkleidung)":
                 df_soll = read_df(
@@ -1437,13 +1525,13 @@ if "kameraden" in tab_map:
                             for _, b_row in treffer_kat.iterrows():
                                 ausg_id = int(b_row["ausgabe_id"])
                                 mrk_txt = f"{b_row['marke']} " if b_row["marke"] and b_row["marke"] != "-" else ""
+                                item_titel = f"{kat_n} – {mrk_txt}{b_row['sorte']} (Gr. {b_row['groesse']})"
                                 ausgeber_info = f" · Ausgeber: **{b_row['ausgegeben_von']}**" if b_row["ausgegeben_von"] else ""
-                                sig_badge = " · ✍️ Unterschrieben" if b_row["unterschrift_data"] else ""
-                                if can_edit_kam:
+                                if can_manage_spind:
                                     bc1, bc2, bc3 = st.columns([4, 1.5, 1])
                                     bc1.write(
                                         f"• {mrk_txt}{b_row['sorte']} (Gr. {b_row['groesse']})  \n"
-                                        f"  _Ausgegeben am: **{fmt_datum(b_row['ausgegeben_am'])}**{ausgeber_info}{sig_badge}_"
+                                        f"  _Ausgegeben am: **{fmt_datum(b_row['ausgegeben_am'])}**{ausgeber_info}_"
                                     )
                                     ret_dat = bc2.date_input(
                                         "Rücknahmedatum",
@@ -1463,10 +1551,20 @@ if "kameraden" in tab_map:
                                 else:
                                     st.write(
                                         f"• {mrk_txt}{b_row['sorte']} (Gr. {b_row['groesse']}) – "
-                                        f"_Ausgegeben am: **{fmt_datum(b_row['ausgegeben_am'])}**{ausgeber_info}{sig_badge}_"
+                                        f"_Ausgegeben am: **{fmt_datum(b_row['ausgegeben_am'])}**{ausgeber_info}_"
                                     )
 
-                            if fehlt_anz > 0 and can_edit_kam:
+                                render_waschmenue(
+                                    conn,
+                                    ausg_id,
+                                    item_titel,
+                                    current_user,
+                                    can_log_wash=can_log_wash,
+                                    can_delete_wash=can_delete_wash,
+                                    key_ctx="soll",
+                                )
+
+                            if fehlt_anz > 0 and can_manage_spind:
                                 df_passend = read_df(
                                     """
                                     SELECT * FROM lager
@@ -1488,11 +1586,10 @@ if "kameraden" in tab_map:
                                     )
                                     if chosen_l_id is not None:
                                         if add_zu_sammelkorb(conn, kam_id, chosen_l_id, chosen_dat):
-                                            st.session_state["sammelausgabe_sign_aktiv"] = False
                                             st.rerun()
 
             else:
-                if can_edit_kam:
+                if can_manage_spind:
                     st.markdown("#### ➕ Artikel zur Sammelausgabe vormerken")
                     df_lager = read_df(
                         "SELECT * FROM lager WHERE bestand > 0 ORDER BY kategorie, sorte, marke, groesse",
@@ -1514,59 +1611,62 @@ if "kameraden" in tab_map:
                         )
                         if chosen_l_id is not None:
                             if add_zu_sammelkorb(conn, kam_id, chosen_l_id, chosen_dat):
-                                st.session_state["sammelausgabe_sign_aktiv"] = False
                                 st.rerun()
 
-                st.markdown("#### 📋 Aktuell im Besitz")
+                st.markdown("#### 📋 Aktuell im Spind / Besitz")
                 if df_besitz_aktuell.empty:
                     st.caption("Noch keine Kleidung zugewiesen.")
                 else:
                     for _, row in df_besitz_aktuell.iterrows():
                         ausg_id = int(row["ausgabe_id"])
                         mrk_txt = f" {row['marke']}" if row["marke"] and row["marke"] != "-" else ""
+                        item_titel = f"{row['kategorie']} –{mrk_txt} {row['sorte']} (Gr. {row['groesse']})"
                         ausgeber_info = f" · Ausgeber: **{row['ausgegeben_von']}**" if row["ausgegeben_von"] else ""
-                        sig_data = row["unterschrift_data"]
-                        sig_badge = " · ✍️ Unterschrieben" if sig_data else ""
 
-                        if can_edit_kam:
-                            c_info, c_dat, c_btn = st.columns([4, 1.5, 1])
-                            c_info.write(
-                                f"• **{row['kategorie']}**:{mrk_txt} {row['sorte']} (Gr. {row['groesse']})  \n"
-                                f"  _Ausgegeben am: **{fmt_datum(row['ausgegeben_am'])}**{ausgeber_info}{sig_badge}_"
-                            )
-                            r_dat = c_dat.date_input(
-                                "Rücknahmedatum",
-                                value=date.today(),
-                                key=f"free_ret_dat_{ausg_id}",
-                                label_visibility="collapsed",
-                            )
-                            if c_btn.button("Rückgabe", key=f"ret_{ausg_id}"):
-                                rueckgabe_durchfuehren(
-                                    conn,
-                                    ausg_id,
-                                    int(row["lager_id"]),
-                                    r_dat,
-                                    ruecknehmer_name=current_user["anzeigename"],
+                        with st.container(border=True):
+                            if can_manage_spind:
+                                c_info, c_dat, c_btn = st.columns([4, 1.5, 1])
+                                c_info.write(
+                                    f"**{row['kategorie']}**:{mrk_txt} {row['sorte']} (**Gr. {row['groesse']}**)  \n"
+                                    f"_Ausgegeben am: **{fmt_datum(row['ausgegeben_am'])}**{ausgeber_info}_"
                                 )
-                                st.rerun()
-                        else:
-                            st.write(
-                                f"• **{row['kategorie']}**:{mrk_txt} {row['sorte']} (Gr. {row['groesse']}) – "
-                                f"_Ausgegeben am: **{fmt_datum(row['ausgegeben_am'])}**{ausgeber_info}{sig_badge}_"
-                            )
+                                r_dat = c_dat.date_input(
+                                    "Rücknahmedatum",
+                                    value=date.today(),
+                                    key=f"free_ret_dat_{ausg_id}",
+                                    label_visibility="collapsed",
+                                )
+                                if c_btn.button("Rückgabe", key=f"ret_{ausg_id}"):
+                                    rueckgabe_durchfuehren(
+                                        conn,
+                                        ausg_id,
+                                        int(row["lager_id"]),
+                                        r_dat,
+                                        ruecknehmer_name=current_user["anzeigename"],
+                                    )
+                                    st.rerun()
+                            else:
+                                st.write(
+                                    f"**{row['kategorie']}**:{mrk_txt} {row['sorte']} (**Gr. {row['groesse']}**)  \n"
+                                    f"_Ausgegeben am: **{fmt_datum(row['ausgegeben_am'])}**{ausgeber_info}_"
+                                )
 
-                        if sig_data:
-                            with st.expander(f"✍️ Unterschrift anzeigen ({row['kategorie']} – {row['sorte']} Gr. {row['groesse']})"):
-                                st.markdown(
-                                    f'<img src="{sig_data}" style="background:#ffffff; border:1px solid #d1d5db; border-radius:8px; padding:6px; max-width:320px; width:100%;" />',
-                                    unsafe_allow_html=True,
-                                )
+                            render_waschmenue(
+                                conn,
+                                ausg_id,
+                                item_titel,
+                                current_user,
+                                can_log_wash=can_log_wash,
+                                can_delete_wash=can_delete_wash,
+                                key_ctx="free",
+                            )
 
                 st.markdown("#### 🕒 Zurückgegebene Kleidung")
                 if df_besitz_zurueck.empty:
                     st.caption("Noch keine Rücknahmen vermerkt.")
                 else:
                     for _, z_row in df_besitz_zurueck.iterrows():
+                        z_ausg_id = int(z_row["ausgabe_id"])
                         mrk_txt = f" {z_row['marke']}" if z_row["marke"] and z_row["marke"] != "-" else ""
                         ausg_von = f" ({z_row['ausgegeben_von']})" if z_row["ausgegeben_von"] else ""
                         rueck_von = f" ({z_row['zurueckgenommen_von']})" if z_row["zurueckgenommen_von"] else ""
@@ -1575,12 +1675,15 @@ if "kameraden" in tab_map:
                             f"  _Ausgegeben: **{fmt_datum(z_row['ausgegeben_am'])}**{ausg_von}  →  "
                             f"Zurückgenommen: **{fmt_datum(z_row['zurueckgenommen_am'])}**{rueck_von}_"
                         )
-                        if z_row["unterschrift_data"]:
-                            with st.expander(f"✍️ Ausgabe-Unterschrift ({z_row['kategorie']} – {z_row['sorte']})"):
-                                st.markdown(
-                                    f'<img src="{z_row["unterschrift_data"]}" style="background:#ffffff; border:1px solid #d1d5db; border-radius:8px; padding:6px; max-width:320px; width:100%;" />',
-                                    unsafe_allow_html=True,
-                                )
+                        render_waschmenue(
+                            conn,
+                            z_ausg_id,
+                            f"{z_row['kategorie']} – {z_row['sorte']}",
+                            current_user,
+                            can_log_wash=False,
+                            can_delete_wash=False,
+                            key_ctx="ret",
+                        )
 
         conn.close()
 
@@ -2185,9 +2288,10 @@ if "stammdaten" in tab_map:
         if current_user["ist_admin"]:
             st.divider()
             with st.expander("⚠️ Komplette Datenbank auf Null zurücksetzen (nur Admin)"):
-                st.warning("Löscht alle Kategorien, Marken, Sorten, Soll-Vorgaben, Bestände, Kameraden und Ausgaben unwiderruflich (Benutzerkonten bleiben erhalten).")
+                st.warning("Löscht alle Kategorien, Marken, Sorten, Soll-Vorgaben, Bestände, Kameraden, Ausgaben und Waschhistorien unwiderruflich (Benutzerkonten bleiben erhalten).")
                 if st.button("Alles komplett löschen & neu starten", type="primary"):
                     for tbl in [
+                        "waeschen",
                         "ausgaben",
                         "bestell_hinweise",
                         "bestellliste",
@@ -2500,12 +2604,28 @@ if "bestellliste" in tab_map:
 # ==========================================
 if "admin" in tab_map:
     with tab_map["admin"]:
-        st.subheader("🔐 Benutzerkonten & Rechteverwaltung")
+        st.subheader("🔐 Benutzerkonten, Profile & Spind-Zuordnung")
         st.caption(
-            f"Als Admin kannst du Konten anlegen, Rechte steuern und Passwörter auf das Startpasswort `{RESET_START_PW}` "
-            "zurücksetzen (Benutzer legen danach ihr eigenes Passwort selbst fest)."
+            f"Lege hier Organisatoren (sehen alle Spinde & Bereiche) oder persönliche Kameraden-Profile an "
+            f"(sehen nur ihre zugeordneten Spinde und können dort Wäschen eintragen). "
+            f"Passwort-Reset setzt das Konto auf `{RESET_START_PW}` zurück."
         )
         conn = get_conn()
+
+        df_kam_opts = read_df("SELECT id, name, spindnummer FROM kameraden ORDER BY spindnummer, name", conn)
+        spind_option_labels = {}
+        for _, kr in df_kam_opts.iterrows():
+            sp_nr = str(kr["spindnummer"] or "").strip()
+            if sp_nr:
+                key_val = sp_nr
+                lbl_val = f"Spind {sp_nr} ({kr['name']})"
+            else:
+                key_val = f"kam:{int(kr['id'])}"
+                lbl_val = f"{kr['name']} (ohne Spindnummer)"
+            spind_option_labels[key_val] = lbl_val
+
+        def format_spind_opt(k: str) -> str:
+            return spind_option_labels.get(k, f"Spind {k}")
 
         PERM_LABELS = {
             "none": "❌ Kein Zugriff",
@@ -2520,6 +2640,12 @@ if "admin" in tab_map:
         }
         EINBUCH_KEYS = list(EINBUCH_LABELS.keys())
 
+        SCOPE_LABELS = {
+            "all": "📋 Alle Spinde & Kameraden (Organisator)",
+            "assigned": "🪪 Nur zugewiesene Spinde (nur eigener Spind & Wäschen)",
+        }
+        SCOPE_KEYS = list(SCOPE_LABELS.keys())
+
         with st.expander("➕ Neuen Benutzer-Account anlegen", expanded=True):
             with st.form("neuer_user_form", clear_on_submit=True):
                 u_c1, u_c2, u_c3 = st.columns(3)
@@ -2527,9 +2653,23 @@ if "admin" in tab_map:
                 new_anzeige = u_c2.text_input("Anzeigename (später selbst änderbar)*", placeholder="z.B. Max Müller")
                 new_pw = u_c3.text_input("Start-Passwort*", type="password", placeholder=f"z.B. {RESET_START_PW}")
 
-                new_is_admin = st.checkbox("👑 Vollzugriff als Administrator (darf auch Benutzer & Rechte verwalten)")
+                sc_c1, sc_c2 = st.columns([1.4, 2])
+                new_scope = sc_c1.selectbox(
+                    "Profiltyp / Spind-Sichtbarkeit",
+                    SCOPE_KEYS,
+                    index=1,
+                    format_func=lambda k: SCOPE_LABELS[k],
+                )
+                new_assigned_spinde = sc_c2.multiselect(
+                    "Zugeordnete Spinde (bei persönlichem Profil)",
+                    list(spind_option_labels.keys()),
+                    format_func=format_spind_opt,
+                    placeholder="Spindnummer(n) auswählen...",
+                )
 
-                st.markdown("**Berechtigungen pro Bereich (falls kein Admin):**")
+                new_is_admin = st.checkbox("👑 Vollzugriff als Administrator (sieht immer alles & verwaltet Benutzer)")
+
+                st.markdown("**Bereichs-Berechtigungen (für Organisatoren ohne Admin-Status):**")
                 p_c1, p_c2, p_c3, p_c4, p_c5 = st.columns(5)
                 p_kam = p_c1.selectbox("Kameraden & Ausgabe", PERM_KEYS, index=2, format_func=lambda k: PERM_LABELS[k])
                 p_lag = p_c2.selectbox("Lagerbestand", PERM_KEYS, index=1, format_func=lambda k: PERM_LABELS[k])
@@ -2540,6 +2680,8 @@ if "admin" in tab_map:
                 if st.form_submit_button("✅ Benutzer anlegen", type="primary"):
                     if not new_username.strip() or not new_anzeige.strip() or not new_pw:
                         st.error("Bitte Benutzername, Anzeigename und Start-Passwort ausfüllen.")
+                    elif (not new_is_admin) and new_scope == "assigned" and not new_assigned_spinde:
+                        st.error("Bitte mindestens einen Spind auswählen oder 'Alle Spinde (Organisator)' wählen.")
                     else:
                         exists = conn.execute(
                             "SELECT id FROM benutzer WHERE username = ?", (new_username.strip(),)
@@ -2548,14 +2690,17 @@ if "admin" in tab_map:
                             st.error("Dieser Benutzername existiert bereits.")
                         else:
                             pw_h, salt_h = hash_password(new_pw)
+                            final_scope = "all" if new_is_admin else new_scope
+                            final_spinde_json = json.dumps([] if final_scope == "all" else new_assigned_spinde)
                             if new_is_admin:
                                 p_kam = p_lag = p_ein = p_stm = p_bst = "edit"
                             conn.execute(
                                 """
                                 INSERT INTO benutzer (
                                     username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
-                                    perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste
-                                ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?)
+                                    perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste,
+                                    spind_scope, erlaubte_spinde
+                                ) VALUES (?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?)
                             """,
                                 (
                                     new_username.strip(),
@@ -2568,6 +2713,8 @@ if "admin" in tab_map:
                                     p_ein,
                                     p_stm,
                                     p_bst,
+                                    final_scope,
+                                    final_spinde_json,
                                 ),
                             )
                             conn.commit()
@@ -2575,14 +2722,22 @@ if "admin" in tab_map:
                             st.rerun()
 
         st.divider()
-        st.markdown("#### Bestehende Benutzer & Rechte anpassen")
+        st.markdown("#### Bestehende Benutzer, Profile & Spind-Zuordnungen")
         df_users = read_df("SELECT * FROM benutzer ORDER BY id", conn)
 
         for _, u_row in df_users.iterrows():
             u_id = int(u_row["id"])
             is_self = u_id == current_user["id"]
+            u_scope = u_row.get("spind_scope") or "all"
+            u_spinde = parse_spind_list(u_row.get("erlaubte_spinde"))
             status_txt = "🟢 Aktiv" if int(u_row["aktiv"]) == 1 else "🔴 Deaktiviert"
-            rolle_txt = "👑 Admin" if int(u_row["ist_admin"]) == 1 else "👤 Benutzer"
+            if int(u_row["ist_admin"]) == 1:
+                rolle_txt = "👑 Admin (Alle Spinde)"
+            elif u_scope == "assigned":
+                sp_preview = ", ".join([format_spind_opt(s) for s in u_spinde]) if u_spinde else "kein Spind"
+                rolle_txt = f"🪪 Nur Spind: {sp_preview}"
+            else:
+                rolle_txt = "📋 Organisator (Alle Spinde)"
             reset_hinweis = " · 🔑 Reset aktiv" if int(u_row.get("pw_muss_geaendert_werden") or 0) == 1 else ""
 
             with st.container(border=True):
@@ -2594,6 +2749,23 @@ if "admin" in tab_map:
                     ec1.text_input("Login-Benutzername (fest)", value=u_row["username"], disabled=True)
                     ed_aktiv = ec2.checkbox("Konto aktiv", value=bool(int(u_row["aktiv"]) == 1), disabled=is_self)
                     ed_admin = ec2.checkbox("👑 Admin", value=bool(int(u_row["ist_admin"]) == 1), disabled=is_self)
+
+                    es1, es2 = st.columns([1.4, 2])
+                    ed_scope = es1.selectbox(
+                        "Profiltyp / Spind-Sichtbarkeit",
+                        SCOPE_KEYS,
+                        index=SCOPE_KEYS.index(u_scope) if u_scope in SCOPE_KEYS else 0,
+                        format_func=lambda k: SCOPE_LABELS[k],
+                        disabled=is_self,
+                    )
+                    all_choices_edit = list(dict.fromkeys(list(spind_option_labels.keys()) + u_spinde))
+                    ed_spinde = es2.multiselect(
+                        "Zugeordnete Spinde",
+                        all_choices_edit,
+                        default=u_spinde,
+                        format_func=format_spind_opt,
+                        disabled=is_self,
+                    )
 
                     ep1, ep2, ep3, ep4, ep5 = st.columns(5)
                     ed_kam = ep1.selectbox(
@@ -2634,31 +2806,38 @@ if "admin" in tab_map:
                     else:
                         b_save, b_reset, b_del = st.columns([2, 1.5, 1])
 
-                    if b_save.form_submit_button("💾 Rechte speichern", width="stretch"):
-                        if ed_admin:
-                            ed_kam = ed_lag = ed_ein = ed_stm = ed_bst = "edit"
-                        conn.execute(
-                            """
-                            UPDATE benutzer
-                            SET ist_admin = ?, aktiv = ?,
-                                perm_kameraden = ?, perm_lager = ?, perm_einbuchen = ?,
-                                perm_stammdaten = ?, perm_bestellliste = ?
-                            WHERE id = ?
-                        """,
-                            (
-                                1 if ed_admin else 0,
-                                1 if ed_aktiv else 0,
-                                ed_kam,
-                                ed_lag,
-                                ed_ein,
-                                ed_stm,
-                                ed_bst,
-                                u_id,
-                            ),
-                        )
-                        conn.commit()
-                        st.success("Rechte gespeichert!")
-                        st.rerun()
+                    if b_save.form_submit_button("💾 Rechte & Spind-Profil speichern", width="stretch"):
+                        final_ed_scope = "all" if ed_admin else ed_scope
+                        if (not ed_admin) and final_ed_scope == "assigned" and not ed_spinde:
+                            st.error("Bitte mindestens einen Spind auswählen oder 'Alle Spinde (Organisator)' wählen.")
+                        else:
+                            if ed_admin:
+                                ed_kam = ed_lag = ed_ein = ed_stm = ed_bst = "edit"
+                            conn.execute(
+                                """
+                                UPDATE benutzer
+                                SET ist_admin = ?, aktiv = ?,
+                                    perm_kameraden = ?, perm_lager = ?, perm_einbuchen = ?,
+                                    perm_stammdaten = ?, perm_bestellliste = ?,
+                                    spind_scope = ?, erlaubte_spinde = ?
+                                WHERE id = ?
+                            """,
+                                (
+                                    1 if ed_admin else 0,
+                                    1 if ed_aktiv else 0,
+                                    ed_kam,
+                                    ed_lag,
+                                    ed_ein,
+                                    ed_stm,
+                                    ed_bst,
+                                    final_ed_scope,
+                                    json.dumps([] if final_ed_scope == "all" else ed_spinde),
+                                    u_id,
+                                ),
+                            )
+                            conn.commit()
+                            st.success("Profil & Rechte gespeichert!")
+                            st.rerun()
 
                     if b_reset is not None and b_reset.form_submit_button(
                         f"🔄 Passwort auf '{RESET_START_PW}' zurücksetzen", width="stretch"
