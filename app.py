@@ -337,10 +337,11 @@ def mark_workspace_dirty(action_label: str = "Änderung"):
 def save_workspace_to_remote():
     ws_conn = get_workspace_conn()
     remote_conn = get_remote_conn()
+    r_cur = remote_conn.cursor()
     try:
         # Kind-Tabellen zuerst leeren, dann Eltern-Tabellen
         for tbl in reversed(WORKSPACE_TABLES):
-            remote_conn.execute(f"DELETE FROM {tbl}")
+            r_cur.execute(f"DELETE FROM {tbl}")
 
         # Eltern-Tabellen zuerst einfügen, dann Kind-Tabellen
         for tbl in WORKSPACE_TABLES:
@@ -350,10 +351,33 @@ def save_workspace_to_remote():
             if cols and rows:
                 placeholders = ", ".join(["?"] * len(cols))
                 col_list = ", ".join(cols)
-                remote_conn.executemany(
+                r_cur.executemany(
                     f"INSERT INTO {tbl} ({col_list}) VALUES ({placeholders})",
                     rows,
                 )
+
+        if is_postgres():
+            for tbl in WORKSPACE_TABLES:
+                if tbl in ("marke_kategorien", "soll_ausstattung"):
+                    continue
+                r_cur.execute(
+                    f"""
+                    SELECT setval(
+                        pg_get_serial_sequence('{tbl}', 'id'),
+                        COALESCE((SELECT MAX(id) FROM {tbl}), 1),
+                        (SELECT COUNT(*) > 0 FROM {tbl})
+                    )
+                """
+                )
+
+        remote_conn.commit()
+    except Exception:
+        remote_conn.rollback()
+        raise
+    finally:
+        remote_conn.close()
+
+    st.session_state["dirty_actions"] = []
 
         if is_postgres():
             for tbl in WORKSPACE_TABLES:
