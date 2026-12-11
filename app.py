@@ -11,7 +11,6 @@ import streamlit.components.v1 as components
 
 try:
     import psycopg2
-    import psycopg2.extras
     HAS_PSYCOPG2 = True
 except ImportError:
     HAS_PSYCOPG2 = False
@@ -126,7 +125,7 @@ def get_conn():
     if db_url:
         if not HAS_PSYCOPG2:
             raise RuntimeError("psycopg2-binary ist nicht installiert. Bitte 'pip install -r requirements.txt' ausführen.")
-        conn = psycopg2.connect(db_url)
+        conn = psycopg2.connect(db_url, connect_timeout=8)
         return PgConnWrapper(conn)
     if is_streamlit_cloud():
         raise RuntimeError(
@@ -150,6 +149,31 @@ def read_df(sql: str, conn, params=None) -> pd.DataFrame:
     if params is not None:
         return pd.read_sql_query(sql, conn, params=params)
     return pd.read_sql_query(sql, conn)
+
+
+def invalidate_data_cache():
+    st.cache_data.clear()
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def cached_read_df(sql: str, db_key: str, params_tuple: tuple = ()) -> pd.DataFrame:
+    conn = get_conn()
+    try:
+        p = params_tuple if params_tuple else None
+        return read_df(sql, conn, params=p)
+    finally:
+        conn.close()
+
+
+def query_df(sql: str, params=None, ttl_cache: bool = True) -> pd.DataFrame:
+    if not ttl_cache:
+        conn = get_conn()
+        try:
+            return read_df(sql, conn, params=params)
+        finally:
+            conn.close()
+    p_tuple = tuple(params) if params is not None else ()
+    return cached_read_df(sql, get_database_url(), p_tuple)
 
 
 def fmt_datum(d_val):
@@ -238,7 +262,8 @@ def parse_spind_list(raw_val) -> list[str]:
     return [x.strip() for x in str(raw_val).split(",") if x.strip()]
 
 
-def init_db():
+@st.cache_resource(show_spinner=False)
+def init_db_once(db_key: str):
     conn = get_conn()
     c = conn.cursor()
 
@@ -421,7 +446,6 @@ def init_db():
         c.execute("ALTER TABLE benutzer ADD COLUMN IF NOT EXISTS erlaubte_spinde TEXT DEFAULT '[]'")
         c.execute("ALTER TABLE benutzer ADD COLUMN IF NOT EXISTS letzter_login TEXT DEFAULT ''")
     else:
-        # SQLite lokaler Fallback
         c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='lager'")
         if c.fetchone():
             cols = [info[1] for info in c.execute("PRAGMA table_info(lager)").fetchall()]
@@ -641,8 +665,6 @@ def init_db():
         if "letzter_login" not in u_cols:
             c.execute("ALTER TABLE benutzer ADD COLUMN letzter_login TEXT DEFAULT ''")
 
-    # Automatische Freischaltung nach 1 Jahr (Eintrittsdatum >= 365 Tage her):
-    # Falls ein Kamerad als "neu" markiert war und 1 Jahr um ist, wird ist_neu automatisch auf 0 gesetzt.
     heute_str = date.today().strftime("%Y-%m-%d")
     grenze_1_jahr = (date.today() - timedelta(days=365)).strftime("%Y-%m-%d")
     c.execute(
@@ -684,9 +706,10 @@ def init_db():
 
     conn.commit()
     conn.close()
+    return True
 
 
-init_db()
+init_db_once(get_database_url())
 
 
 def ist_mindestens_1_jahr_dabei(kam_row) -> bool:
@@ -708,7 +731,6 @@ def ist_neuer_kamerad(kam_row) -> bool:
 
 
 def berechne_soll_fuer_kamerad(kam_row, s_row) -> tuple[int, str]:
-    """Gibt (soll_menge, hinweis) für einen Kameraden und eine Soll-Zeile zurück."""
     ist_agt = int(kam_row.get("ist_agt") or 0) == 1
     ist_neu = ist_neuer_kamerad(kam_row)
     hat_1_jahr = ist_mindestens_1_jahr_dabei(kam_row)
@@ -732,8 +754,7 @@ def berechne_soll_fuer_kamerad(kam_row, s_row) -> tuple[int, str]:
     return basis, grund
 
 
-def ermittle_fehlende_soll_liste(conn, df_kam: pd.DataFrame, df_soll: pd.DataFrame, df_ausgaben_aktiv: pd.DataFrame) -> list[dict]:
-    """Ermittelt für alle Kameraden, welche Soll-Bekleidung aktuell fehlt."""
+def ermittle_fehlende_soll_liste(df_kam: pd.DataFrame, df_soll: pd.DataFrame, df_ausgaben_aktiv: pd.DataFrame) -> list[dict]:
     fehlliste = []
     if df_kam.empty or df_soll.empty:
         return fehlliste
@@ -874,7 +895,6 @@ def pruefe_mindestbestand_fuer_lager(conn, lager_id, notify=True):
 
 
 def markiere_angekommene_kameraden_artikel(conn, kat, mrk, srt, gr):
-    """Prüft, ob für diese Position eine kameradenbezogene Bestellung/Reservierung offen war, und markiert sie als 'DA'."""
     mrk_clean = mrk or "-"
     rows = conn.execute(
         """
@@ -926,7 +946,6 @@ def sammelausgabe_durchfuehren(conn, kam_id, items, ausgeber_name=""):
             )
             if l_row:
                 kat_l, mrk_l, srt_l, gr_l = l_row
-                # Falls der Kamerad eine "ist da"-Meldung für diesen Artikel hatte, gilt sie nach Ausgabe als abgeholt/erledigt
                 conn.execute(
                     """
                     DELETE FROM bestell_hinweise
@@ -952,6 +971,7 @@ def sammelausgabe_durchfuehren(conn, kam_id, items, ausgeber_name=""):
         pruefe_mindestbestand_fuer_lager(conn, l_id, notify=True)
 
     conn.commit()
+    invalidate_data_cache()
     return gebuchte_anzahl
 
 
@@ -967,6 +987,7 @@ def rueckgabe_durchfuehren(conn, ausgabe_id, lager_id, rueck_datum, ruecknehmer_
     )
     pruefe_mindestbestand_fuer_lager(conn, lager_id, notify=False)
     conn.commit()
+    invalidate_data_cache()
 
 
 def get_sammelkorb_fuer_kamerad(kam_id):
@@ -1004,14 +1025,13 @@ def add_zu_sammelkorb(conn, kam_id, lager_id, ausgabe_datum):
 
 
 def render_waschmenue(conn, ausgabe_id, titel_label, current_user, can_log_wash=True, can_delete_wash=False, key_ctx="std"):
-    df_w = read_df(
+    df_w = query_df(
         """
         SELECT id, gewaschen_am, COALESCE(eingetragen_von, '') as eingetragen_von, COALESCE(bemerkung, '') as bemerkung
         FROM waeschen
         WHERE ausgabe_id = ?
         ORDER BY gewaschen_am DESC, id DESC
     """,
-        conn,
         params=(int(ausgabe_id),),
     )
     anzahl_w = len(df_w)
@@ -1044,6 +1064,7 @@ def render_waschmenue(conn, ausgabe_id, titel_label, current_user, can_log_wash=
                             (int(ausgabe_id), d_str, current_user["anzeigename"], w_bem.strip()),
                         )
                         conn.commit()
+                        invalidate_data_cache()
                         st.toast(f"🧺 Wäsche für {titel_label} eingetragen!")
                         st.rerun()
 
@@ -1062,6 +1083,7 @@ def render_waschmenue(conn, ausgabe_id, titel_label, current_user, can_log_wash=
                     if wl2.button("🗑️", key=f"del_w_{key_ctx}_{w_id}", help="Wascheintrag löschen"):
                         conn.execute("DELETE FROM waeschen WHERE id = ?", (w_id,))
                         conn.commit()
+                        invalidate_data_cache()
                         st.rerun()
                 else:
                     st.write(f"**{nr_w}.** {fmt_datum(w_row['gewaschen_am'])}{wer_txt}{bem_txt}")
@@ -1126,7 +1148,6 @@ def render_typ_und_groesse_ausgabe(conn, df_pool, key_prefix, ausgabe_datum_defa
 
 
 def verschiebe_bestellungen_an_wf(conn, user_anzeigename: str, wf_datum_str: str = None) -> int:
-    """Verschiebt alle noch offenen ('offen') Bestellpositionen mit Datum an den Wehrführer."""
     d_wf = wf_datum_str or date.today().strftime("%Y-%m-%d")
     rows = conn.execute(
         "SELECT id, menge FROM bestellliste WHERE COALESCE(wf_status, 'offen') = 'offen'"
@@ -1146,6 +1167,7 @@ def verschiebe_bestellungen_an_wf(conn, user_anzeigename: str, wf_datum_str: str
             (d_wf, user_anzeigename, int(m_val or 0), int(m_val or 0), int(b_id)),
         )
     conn.commit()
+    invalidate_data_cache()
     return len(rows)
 
 
@@ -1329,21 +1351,30 @@ def lade_aktuellen_user():
     uid = st.session_state.get("auth_user_id")
     if not uid:
         return None
+    cached_u = st.session_state.get("cached_auth_user")
+    if cached_u and int(cached_u.get("id", -1)) == int(uid):
+        return cached_u
+
     conn = get_conn()
-    row = conn.execute(
-        """
-        SELECT id, username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
-               perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste,
-               COALESCE(spind_scope, 'all'), COALESCE(erlaubte_spinde, '[]'), COALESCE(letzter_login, '')
-        FROM benutzer WHERE id = ?
-    """,
-        (int(uid),),
-    ).fetchone()
-    conn.close()
+    try:
+        row = conn.execute(
+            """
+            SELECT id, username, anzeigename, pw_hash, salt, ist_admin, aktiv, pw_muss_geaendert_werden,
+                   perm_kameraden, perm_lager, perm_einbuchen, perm_stammdaten, perm_bestellliste,
+                   COALESCE(spind_scope, 'all'), COALESCE(erlaubte_spinde, '[]'), COALESCE(letzter_login, '')
+            FROM benutzer WHERE id = ?
+        """,
+            (int(uid),),
+        ).fetchone()
+    finally:
+        conn.close()
+
     if not row or int(row[6]) != 1:
         st.session_state["auth_user_id"] = None
+        st.session_state.pop("cached_auth_user", None)
         return None
-    return {
+
+    user_obj = {
         "id": int(row[0]),
         "username": row[1],
         "anzeigename": row[2],
@@ -1360,6 +1391,8 @@ def lade_aktuellen_user():
         "erlaubte_spinde": parse_spind_list(row[14]),
         "letzter_login": row[15] or "",
     }
+    st.session_state["cached_auth_user"] = user_obj
+    return user_obj
 
 
 def filter_kameraden_fuer_user(df_kam: pd.DataFrame, user: dict) -> pd.DataFrame:
@@ -1378,7 +1411,7 @@ def filter_kameraden_fuer_user(df_kam: pd.DataFrame, user: dict) -> pd.DataFrame
 
 
 # ==========================================
-# LOGIN-PRÜFUNG (MIT FEHLVERSUCH-SPERRE & LOGIN-ZEITSTEMPEL)
+# LOGIN-PRÜFUNG
 # ==========================================
 current_user = lade_aktuellen_user()
 
@@ -1398,57 +1431,53 @@ if current_user is None:
                     st.error(f"Zu viele Fehlversuche. Bitte {mins}m {secs:02d}s warten.")
                 else:
                     conn = get_conn()
-                    u_row = conn.execute(
-                        "SELECT id, pw_hash, salt, aktiv, COALESCE(letzter_login, '') FROM benutzer WHERE username = ?",
-                        (clean_user,),
-                    ).fetchone()
-                    if not u_row:
-                        conn.close()
-                        rem_after = record_failed_login(clean_user)
-                        if rem_after > 0:
-                            mins, secs = divmod(rem_after, 60)
-                            st.error(f"Zu viele Fehlversuche. Login für {mins}m {secs:02d}s gesperrt.")
+                    try:
+                        u_row = conn.execute(
+                            "SELECT id, pw_hash, salt, aktiv, COALESCE(letzter_login, '') FROM benutzer WHERE username = ?",
+                            (clean_user,),
+                        ).fetchone()
+                        if not u_row:
+                            rem_after = record_failed_login(clean_user)
+                            if rem_after > 0:
+                                mins, secs = divmod(rem_after, 60)
+                                st.error(f"Zu viele Fehlversuche. Login für {mins}m {secs:02d}s gesperrt.")
+                            else:
+                                st.error("Benutzername oder Passwort falsch.")
+                        elif int(u_row[3]) != 1:
+                            st.error("Dieses Benutzerkonto ist deaktiviert. Bitte beim Admin melden.")
+                        elif verify_password(p_in, u_row[1], u_row[2]):
+                            uid_login = int(u_row[0])
+                            vorheriger_login = u_row[4] or ""
+                            jetzt_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            conn.execute(
+                                "UPDATE benutzer SET letzter_login = ? WHERE id = ?",
+                                (jetzt_ts, uid_login),
+                            )
+                            conn.commit()
+                            clear_failed_login(clean_user)
+                            st.session_state["auth_user_id"] = uid_login
+                            st.session_state.pop("cached_auth_user", None)
+                            st.session_state["vorheriger_login_dieser_session"] = vorheriger_login
+                            st.session_state["show_dashboard"] = True
+                            st.rerun()
                         else:
-                            st.error("Benutzername oder Passwort falsch.")
-                    elif int(u_row[3]) != 1:
+                            rem_after = record_failed_login(clean_user)
+                            if rem_after > 0:
+                                mins, secs = divmod(rem_after, 60)
+                                st.error(f"Zu viele Fehlversuche. Login für {mins}m {secs:02d}s gesperrt.")
+                            else:
+                                st.error("Benutzername oder Passwort falsch.")
+                    finally:
                         conn.close()
-                        st.error("Dieses Benutzerkonto ist deaktiviert. Bitte beim Admin melden.")
-                    elif verify_password(p_in, u_row[1], u_row[2]):
-                        uid_login = int(u_row[0])
-                        vorheriger_login = u_row[4] or ""
-                        jetzt_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        conn.execute(
-                            "UPDATE benutzer SET letzter_login = ? WHERE id = ?",
-                            (jetzt_ts, uid_login),
-                        )
-                        conn.commit()
-                        conn.close()
-                        clear_failed_login(clean_user)
-                        st.session_state["auth_user_id"] = uid_login
-                        st.session_state["vorheriger_login_dieser_session"] = vorheriger_login
-                        st.session_state["show_dashboard"] = True
-                        st.rerun()
-                    else:
-                        conn.close()
-                        rem_after = record_failed_login(clean_user)
-                        if rem_after > 0:
-                            mins, secs = divmod(rem_after, 60)
-                            st.error(f"Zu viele Fehlversuche. Login für {mins}m {secs:02d}s gesperrt.")
-                        else:
-                            st.error("Benutzername oder Passwort falsch.")
 
-        conn = get_conn()
-        adm_row = conn.execute(
-            "SELECT pw_hash, salt FROM benutzer WHERE username = 'admin'"
-        ).fetchone()
-        conn.close()
-        if adm_row and verify_password("admin123", adm_row[0], adm_row[1]):
+        adm_df = query_df("SELECT pw_hash, salt FROM benutzer WHERE username = 'admin'")
+        if not adm_df.empty and verify_password("admin123", adm_df.iloc[0]["pw_hash"], adm_df.iloc[0]["salt"]):
             st.caption("Erst-Login Admin: Benutzername `admin` · Startpasswort `admin123`")
     st.stop()
 
 
 # ==========================================
-# PFLICHT-PASSWORTÄNDERUNG NACH START- / RESET-PASSWORT
+# PFLICHT-PASSWORTÄNDERUNG
 # ==========================================
 if current_user["pw_muss_geaendert_werden"]:
     st.title("🔑 Eigenes Passwort festlegen")
@@ -1471,20 +1500,24 @@ if current_user["pw_muss_geaendert_werden"]:
                 else:
                     pw_h, salt_h = hash_password(p_neu1)
                     conn = get_conn()
-                    conn.execute(
-                        """
-                        UPDATE benutzer
-                        SET anzeigename = ?, pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 0
-                        WHERE id = ?
-                    """,
-                        (neu_anzeige.strip() or current_user["anzeigename"], pw_h, salt_h, current_user["id"]),
-                    )
-                    conn.commit()
-                    conn.close()
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE benutzer
+                            SET anzeigename = ?, pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 0
+                            WHERE id = ?
+                        """,
+                            (neu_anzeige.strip() or current_user["anzeigename"], pw_h, salt_h, current_user["id"]),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    st.session_state.pop("cached_auth_user", None)
                     st.success("Dein neues Passwort ist gespeichert!")
                     st.rerun()
             if b_out.form_submit_button("Abmelden", width="stretch"):
                 st.session_state["auth_user_id"] = None
+                st.session_state.pop("cached_auth_user", None)
                 st.rerun()
     st.stop()
 
@@ -1503,9 +1536,10 @@ bereich_aktiv = head_c2.selectbox(
 )
 with head_c3:
     if st.button("🔄 Aktualisieren", help="Daten sofort neu laden, ohne dich abzumelden", width="stretch"):
-        st.cache_data.clear()
+        st.session_state.pop("cached_auth_user", None)
+        invalidate_data_cache()
         st.rerun()
-    dash_open = st.session_state.get("show_dashboard", True)
+    dash_open = st.session_state.get("show_dashboard", False)
     if st.button("🏠 Start-Board" if not dash_open else "✖️ Board zu", width="stretch"):
         st.session_state["show_dashboard"] = not dash_open
         st.rerun()
@@ -1525,31 +1559,24 @@ with head_c4:
         st.rerun()
     if hc_b.button("🚪 Abmelden", width="stretch"):
         st.session_state["auth_user_id"] = None
+        st.session_state.pop("cached_auth_user", None)
         st.session_state["show_mein_konto"] = False
         st.rerun()
 
 
 # ==========================================
-# BEGRÜSSUNGSDASHBOARD BEIM LOGIN
+# BEGRÜSSUNGSDASHBOARD (NUR BEI AKTIVEM SHOW_DASHBOARD)
 # ==========================================
-if st.session_state.get("show_dashboard", True):
-    conn_dash = get_conn()
-    df_kam_dash_all = read_df("SELECT * FROM kameraden ORDER BY name", conn_dash)
-    df_kam_dash = filter_kameraden_fuer_user(df_kam_dash_all, current_user)
-    df_soll_dash = read_df("SELECT * FROM soll_ausstattung ORDER BY kategorie_name", conn_dash)
-    df_ausg_dash = read_df(
-        "SELECT kamerad_id, lager_id, menge, ausgegeben_am FROM ausgaben WHERE zurueckgenommen_am IS NULL",
-        conn_dash,
-    )
+if st.session_state.get("show_dashboard", False):
+    df_kam_dash = filter_kameraden_fuer_user(query_df("SELECT * FROM kameraden ORDER BY name"), current_user)
+    df_soll_dash = query_df("SELECT * FROM soll_ausstattung ORDER BY kategorie_name")
+    df_ausg_dash = query_df("SELECT kamerad_id, lager_id, menge, ausgegeben_am FROM ausgaben WHERE zurueckgenommen_am IS NULL")
     if not df_ausg_dash.empty:
-        df_lag_kat_dash = read_df("SELECT id, kategorie FROM lager", conn_dash)
+        df_lag_kat_dash = query_df("SELECT id, kategorie FROM lager")
         df_ausg_dash = df_ausg_dash.merge(df_lag_kat_dash, left_on="lager_id", right_on="id", how="left")
 
-    df_eingaenge_dash = read_df(
-        "SELECT * FROM lager_eingaenge ORDER BY id DESC LIMIT 30",
-        conn_dash,
-    )
-    df_angekommen_dash = read_df(
+    df_eingaenge_dash = query_df("SELECT * FROM lager_eingaenge ORDER BY id DESC LIMIT 25")
+    df_angekommen_dash = query_df(
         """
         SELECT h.id, h.anzahl, h.hinweis, h.kamerad_id, h.kamerad_name, h.artikel_bezeichnung, h.abgeholt_am,
                b.kategorie, b.marke, b.sorte, b.groesse
@@ -1557,10 +1584,8 @@ if st.session_state.get("show_dashboard", True):
         JOIN bestellliste b ON h.bestell_id = b.id
         WHERE COALESCE(h.abgeholt, 0) = 1
         ORDER BY h.id DESC
-    """,
-        conn_dash,
+    """
     )
-    conn_dash.close()
 
     vorher_login_str = st.session_state.get("vorheriger_login_dieser_session") or current_user.get("letzter_login") or ""
     vorher_login_dt = None
@@ -1575,11 +1600,10 @@ if st.session_state.get("show_dashboard", True):
     with st.container(border=True):
         d_top1, d_top2 = st.columns([4, 1])
         d_top1.subheader(f"👋 Willkommen zurück, {current_user['anzeigename']}!")
-        if d_top2.button("In die App wechseln", type="primary", width="stretch"):
+        if d_top2.button("Board schließen", type="primary", width="stretch"):
             st.session_state["show_dashboard"] = False
             st.rerun()
 
-        # 1. Deutliche Meldung, wenn Sachen für bestimmte Kameraden eingetroffen sind (z.B. "Tonis Hose ist da")
         if not df_angekommen_dash.empty:
             for _, ak_r in df_angekommen_dash.iterrows():
                 k_nm = str(ak_r.get("kamerad_name") or "").strip()
@@ -1599,8 +1623,7 @@ if st.session_state.get("show_dashboard", True):
                         f"am {fmt_datum(ak_r.get('abgeholt_am'))}."
                     )
 
-        # 2. Wem fehlt was an Sollbekleidung + Änderungen seit letztem Login
-        fehlende_items = ermittle_fehlende_soll_liste(None, df_kam_dash, df_soll_dash, df_ausg_dash)
+        fehlende_items = ermittle_fehlende_soll_liste(df_kam_dash, df_soll_dash, df_ausg_dash)
 
         dc1, dc2 = st.columns(2)
         with dc1:
@@ -1665,12 +1688,15 @@ if st.session_state.get("show_mein_konto", False):
                 if st.form_submit_button("Anzeigename speichern", type="primary"):
                     if mein_name_in.strip():
                         conn = get_conn()
-                        conn.execute(
-                            "UPDATE benutzer SET anzeigename = ? WHERE id = ?",
-                            (mein_name_in.strip(), current_user["id"]),
-                        )
-                        conn.commit()
-                        conn.close()
+                        try:
+                            conn.execute(
+                                "UPDATE benutzer SET anzeigename = ? WHERE id = ?",
+                                (mein_name_in.strip(), current_user["id"]),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.session_state.pop("cached_auth_user", None)
                         st.success("Anzeigename aktualisiert!")
                         st.rerun()
                     else:
@@ -1692,12 +1718,15 @@ if st.session_state.get("show_mein_konto", False):
                     else:
                         pw_h, salt_h = hash_password(neu_pw1_in)
                         conn = get_conn()
-                        conn.execute(
-                            "UPDATE benutzer SET pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 0 WHERE id = ?",
-                            (pw_h, salt_h, current_user["id"]),
-                        )
-                        conn.commit()
-                        conn.close()
+                        try:
+                            conn.execute(
+                                "UPDATE benutzer SET pw_hash = ?, salt = ?, pw_muss_geaendert_werden = 0 WHERE id = ?",
+                                (pw_h, salt_h, current_user["id"]),
+                            )
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        st.session_state.pop("cached_auth_user", None)
                         st.success("Dein Passwort wurde erfolgreich geändert!")
                         st.rerun()
 
@@ -1770,6 +1799,7 @@ if "kameraden" in tab_map:
                                 ),
                             )
                             conn.commit()
+                            invalidate_data_cache()
                             st.success(f"{name} angelegt!")
                             st.rerun()
                         else:
@@ -1779,7 +1809,7 @@ if "kameraden" in tab_map:
         else:
             st.caption("🔒 Lesemodus – Du kannst Kameraden und ihre Ausstattung einsehen, aber nichts ändern.")
 
-        df_kam_all = read_df("SELECT * FROM kameraden ORDER BY name", conn)
+        df_kam_all = query_df("SELECT * FROM kameraden ORDER BY name")
         df_kam = filter_kameraden_fuer_user(df_kam_all, current_user)
 
         if df_kam.empty:
@@ -1844,6 +1874,7 @@ if "kameraden" in tab_map:
                             conn.execute("DELETE FROM ausgaben WHERE kamerad_id = ?", (kam_del_id,))
                             conn.execute("DELETE FROM kameraden WHERE id = ?", (kam_del_id,))
                             conn.commit()
+                            invalidate_data_cache()
                             if "sammelausgabe_korb" in st.session_state:
                                 st.session_state["sammelausgabe_korb"].pop(kam_del_id, None)
                             st.rerun()
@@ -1941,12 +1972,13 @@ if "kameraden" in tab_map:
                                     ),
                                 )
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.success("Kameradendaten aktualisiert!")
                                 st.rerun()
                             else:
                                 st.error("Name darf nicht leer sein.")
 
-            df_besitz_aktuell = read_df(
+            df_besitz_aktuell = query_df(
                 """
                 SELECT a.id as ausgabe_id, l.id as lager_id, l.kategorie, l.marke, l.sorte, l.groesse,
                        a.menge, a.ausgegeben_am, COALESCE(a.ausgegeben_von, '') as ausgegeben_von
@@ -1955,11 +1987,10 @@ if "kameraden" in tab_map:
                 WHERE a.kamerad_id = ? AND a.zurueckgenommen_am IS NULL
                 ORDER BY a.ausgegeben_am DESC, a.id DESC
             """,
-                conn,
                 params=(kam_id,),
             )
 
-            df_besitz_zurueck = read_df(
+            df_besitz_zurueck = query_df(
                 """
                 SELECT a.id as ausgabe_id, l.kategorie, l.marke, l.sorte, l.groesse,
                        a.menge, a.ausgegeben_am, COALESCE(a.ausgegeben_von, '') as ausgegeben_von,
@@ -1969,7 +2000,6 @@ if "kameraden" in tab_map:
                 WHERE a.kamerad_id = ? AND a.zurueckgenommen_am IS NOT NULL
                 ORDER BY a.zurueckgenommen_am DESC, a.id DESC
             """,
-                conn,
                 params=(kam_id,),
             )
 
@@ -1985,10 +2015,7 @@ if "kameraden" in tab_map:
                 st.divider()
 
             if bereich_modus == "🎯 Soll / Ist (Einkleidung)":
-                df_soll = read_df(
-                    "SELECT * FROM soll_ausstattung ORDER BY kategorie_name",
-                    conn,
-                )
+                df_soll = query_df("SELECT * FROM soll_ausstattung ORDER BY kategorie_name")
 
                 if df_soll.empty:
                     st.info(
@@ -2062,13 +2089,12 @@ if "kameraden" in tab_map:
                                 )
 
                             if fehlt_anz > 0 and can_manage_spind:
-                                df_passend = read_df(
+                                df_passend = query_df(
                                     """
                                     SELECT * FROM lager
                                     WHERE kategorie = ? AND bestand > 0
                                     ORDER BY sorte, marke, groesse
                                 """,
-                                    conn,
                                     params=(kat_n,),
                                 )
                                 if df_passend.empty:
@@ -2088,10 +2114,7 @@ if "kameraden" in tab_map:
             else:
                 if can_manage_spind:
                     st.markdown("#### ➕ Artikel zur Sammelausgabe vormerken")
-                    df_lager = read_df(
-                        "SELECT * FROM lager WHERE bestand > 0 ORDER BY kategorie, sorte, marke, groesse",
-                        conn,
-                    )
+                    df_lager = query_df("SELECT * FROM lager WHERE bestand > 0 ORDER BY kategorie, sorte, marke, groesse")
 
                     if df_lager.empty:
                         st.warning("Aktuell kein Bestand im Lager.")
@@ -2186,7 +2209,7 @@ if "kameraden" in tab_map:
 
 
 # ==========================================
-# TAB 2: LAGERBESTAND (KATEGORIEN + GESAMTLISTE)
+# TAB 2: LAGERBESTAND
 # ==========================================
 if "lager" in tab_map:
     with tab_map["lager"]:
@@ -2194,15 +2217,14 @@ if "lager" in tab_map:
         if not can_edit_lager:
             st.caption("🔒 Lesemodus – Du kannst den Lagerbestand ansehen, aber keine Mengen oder Mindestbestände ändern.")
 
-        conn = get_conn()
-        df_l = read_df(
-            "SELECT id, kategorie, marke, sorte, groesse, bestand, mindestbestand FROM lager ORDER BY kategorie, marke, sorte, groesse",
-            conn,
+        df_l = query_df(
+            "SELECT id, kategorie, marke, sorte, groesse, bestand, mindestbestand FROM lager ORDER BY kategorie, marke, sorte, groesse"
         )
 
         if df_l.empty:
             st.info("Noch kein Lagerbestand vorhanden.")
         else:
+            conn = get_conn()
             sub_ansicht = st.radio(
                 "Ansicht wählen:",
                 ["🗂️ Nach Kategorien (Übersicht)", "📋 Gesamtliste & Mehrfachfilter"],
@@ -2299,6 +2321,7 @@ if "lager" in tab_map:
                                 )
                                 pruefe_mindestbestand_fuer_lager(conn, l_id, notify=False)
                         conn.commit()
+                        invalidate_data_cache()
                         st.success(f"Bestand für '{akt_kat}' gespeichert!")
                         st.rerun()
                 else:
@@ -2366,6 +2389,7 @@ if "lager" in tab_map:
                                 )
                                 pruefe_mindestbestand_fuer_lager(conn, l_id, notify=False)
                         conn.commit()
+                        invalidate_data_cache()
                         st.success("Lagerbestand und Bestellliste aktualisiert!")
                         st.rerun()
                 else:
@@ -2374,25 +2398,23 @@ if "lager" in tab_map:
                         hide_index=True,
                         width="stretch",
                     )
-        conn.close()
+            conn.close()
 
 
 # ==========================================
-# TAB 3: EIGENER REITER FÜR BESTAND EINBUCHEN
+# TAB 3: BESTAND EINBUCHEN
 # ==========================================
 if "einbuchen" in tab_map:
     with tab_map["einbuchen"]:
-        conn = get_conn()
-        df_kat = read_df("SELECT * FROM kategorien ORDER BY name", conn)
-        df_sorten = read_df(
+        df_kat = query_df("SELECT * FROM kategorien ORDER BY name")
+        df_sorten = query_df(
             """
             SELECT s.id, s.name as sorte, s.kategorie_id, k.name as kategorie, s.marke_id, m.name as marke
             FROM sorten s
             JOIN kategorien k ON s.kategorie_id = k.id
             LEFT JOIN marken m ON s.marke_id = m.id
             ORDER BY s.name
-        """,
-            conn,
+        """
         )
 
         st.subheader("➕ Bestand einbuchen / neu anlegen")
@@ -2403,7 +2425,7 @@ if "einbuchen" in tab_map:
             sel_kat = st.selectbox("1. Kategorie wählen", kat_liste, key="einbuch_kat")
             kat_id = int(df_kat[df_kat["name"] == sel_kat].iloc[0]["id"])
 
-            df_mrk_passend = read_df(
+            df_mrk_passend = query_df(
                 """
                 SELECT m.id, m.name
                 FROM marken m
@@ -2411,7 +2433,6 @@ if "einbuchen" in tab_map:
                 WHERE mk.kategorie_id = ?
                 ORDER BY m.name
             """,
-                conn,
                 params=(kat_id,),
             )
 
@@ -2458,60 +2479,64 @@ if "einbuchen" in tab_map:
                     if not mrk_final or not sorte_final or sorte_final == "➕ Neue Sorte / Typ direkt hier eingeben..." or not groesse.strip():
                         st.error("Bitte Marke, Sorte/Typ und Größe vollständig angeben.")
                     else:
-                        mrk_id = None
-                        if mrk_final != "-":
-                            conn.execute("INSERT INTO marken (name) VALUES (?) ON CONFLICT DO NOTHING", (mrk_final,))
-                            row_m = conn.execute("SELECT id FROM marken WHERE name = ?", (mrk_final,)).fetchone()
-                            if row_m:
-                                mrk_id = int(row_m[0])
-                                conn.execute(
-                                    "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
-                                    (mrk_id, kat_id),
-                                )
+                        conn = get_conn()
+                        try:
+                            mrk_id = None
+                            if mrk_final != "-":
+                                conn.execute("INSERT INTO marken (name) VALUES (?) ON CONFLICT DO NOTHING", (mrk_final,))
+                                row_m = conn.execute("SELECT id FROM marken WHERE name = ?", (mrk_final,)).fetchone()
+                                if row_m:
+                                    mrk_id = int(row_m[0])
+                                    conn.execute(
+                                        "INSERT INTO marke_kategorien (marke_id, kategorie_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                                        (mrk_id, kat_id),
+                                    )
 
-                        conn.execute(
-                            "INSERT INTO sorten (kategorie_id, marke_id, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                            (kat_id, mrk_id, sorte_final),
-                        )
-                        conn.execute(
-                            """
-                            INSERT INTO lager (kategorie, marke, sorte, groesse, bestand, mindestbestand)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(kategorie, marke, sorte, groesse)
-                            DO UPDATE SET bestand = lager.bestand + excluded.bestand,
-                                          mindestbestand = excluded.mindestbestand
-                        """,
-                            (sel_kat, mrk_final, sorte_final, groesse.strip(), int(anzahl), int(mindest)),
-                        )
-                        if int(anzahl) > 0:
+                            conn.execute(
+                                "INSERT INTO sorten (kategorie_id, marke_id, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                                (kat_id, mrk_id, sorte_final),
+                            )
                             conn.execute(
                                 """
-                                INSERT INTO lager_eingaenge (kategorie, marke, sorte, groesse, menge, eingebucht_von, eingebucht_am)
-                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                INSERT INTO lager (kategorie, marke, sorte, groesse, bestand, mindestbestand)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(kategorie, marke, sorte, groesse)
+                                DO UPDATE SET bestand = lager.bestand + excluded.bestand,
+                                              mindestbestand = excluded.mindestbestand
                             """,
-                                (
-                                    sel_kat,
-                                    mrk_final,
-                                    sorte_final,
-                                    groesse.strip(),
-                                    int(anzahl),
-                                    current_user["anzeigename"],
-                                    date.today().strftime("%Y-%m-%d"),
-                                ),
+                                (sel_kat, mrk_final, sorte_final, groesse.strip(), int(anzahl), int(mindest)),
                             )
-                            markiere_angekommene_kameraden_artikel(conn, sel_kat, mrk_final, sorte_final, groesse.strip())
+                            if int(anzahl) > 0:
+                                conn.execute(
+                                    """
+                                    INSERT INTO lager_eingaenge (kategorie, marke, sorte, groesse, menge, eingebucht_von, eingebucht_am)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                    (
+                                        sel_kat,
+                                        mrk_final,
+                                        sorte_final,
+                                        groesse.strip(),
+                                        int(anzahl),
+                                        current_user["anzeigename"],
+                                        date.today().strftime("%Y-%m-%d"),
+                                    ),
+                                )
+                                markiere_angekommene_kameraden_artikel(conn, sel_kat, mrk_final, sorte_final, groesse.strip())
 
-                        row_l = conn.execute(
-                            "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
-                            (sel_kat, mrk_final, sorte_final, groesse.strip()),
-                        ).fetchone()
-                        if row_l:
-                            pruefe_mindestbestand_fuer_lager(conn, int(row_l[0]), notify=True)
-                        conn.commit()
+                            row_l = conn.execute(
+                                "SELECT id FROM lager WHERE kategorie = ? AND marke = ? AND sorte = ? AND groesse = ?",
+                                (sel_kat, mrk_final, sorte_final, groesse.strip()),
+                            ).fetchone()
+                            if row_l:
+                                pruefe_mindestbestand_fuer_lager(conn, int(row_l[0]), notify=True)
+                            conn.commit()
+                        finally:
+                            conn.close()
+                        invalidate_data_cache()
                         mrk_txt = f"{mrk_final} " if mrk_final != "-" else ""
                         st.success(f"{anzahl}x {mrk_txt}{sorte_final} (Gr. {groesse.strip()}) gespeichert!")
                         st.rerun()
-        conn.close()
 
 
 # ==========================================
@@ -2527,6 +2552,20 @@ if "stammdaten" in tab_map:
         conn = get_conn()
         col_k, col_m, col_s = st.columns(3)
 
+        df_k_all = query_df("SELECT id, name FROM kategorien ORDER BY name")
+        df_m_all = query_df("SELECT id, name FROM marken ORDER BY name")
+        df_mk_all = query_df("SELECT marke_id, kategorie_id FROM marke_kategorien")
+        df_s_all = query_df(
+            """
+            SELECT s.id, s.name as sorte, s.kategorie_id, k.name as kategorie, s.marke_id, COALESCE(m.name, '') as marke
+            FROM sorten s
+            JOIN kategorien k ON s.kategorie_id = k.id
+            LEFT JOIN marken m ON s.marke_id = m.id
+            ORDER BY k.name, m.name, s.name
+        """
+        )
+        kat_id_to_name = {int(r["id"]): r["name"] for _, r in df_k_all.iterrows()}
+
         # --- SPALTE 1: KATEGORIEN ---
         with col_k:
             st.markdown("#### 1. Kategorien")
@@ -2537,14 +2576,14 @@ if "stammdaten" in tab_map:
                         if n_kat.strip():
                             conn.execute("INSERT INTO kategorien (name) VALUES (?) ON CONFLICT DO NOTHING", (n_kat.strip(),))
                             conn.commit()
+                            invalidate_data_cache()
                             st.rerun()
 
-            df_k_show = read_df("SELECT id, name FROM kategorien ORDER BY name", conn)
-            with st.expander(f"📋 Kategorien-Liste öffnen ({len(df_k_show)})", expanded=False):
-                if df_k_show.empty:
+            with st.expander(f"📋 Kategorien-Liste öffnen ({len(df_k_all)})", expanded=False):
+                if df_k_all.empty:
                     st.caption("Noch keine Kategorien angelegt.")
                 else:
-                    for _, row in df_k_show.iterrows():
+                    for _, row in df_k_all.iterrows():
                         if can_edit_stamm:
                             c_txt, c_edit, c_del = st.columns([3, 1, 1])
                             c_txt.write(f"• {row['name']}")
@@ -2555,6 +2594,7 @@ if "stammdaten" in tab_map:
                                 conn.execute("DELETE FROM sorten WHERE kategorie_id = ?", (int(row["id"]),))
                                 conn.execute("DELETE FROM kategorien WHERE id = ?", (int(row["id"]),))
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.rerun()
 
                             if st.session_state.get(f"edit_kat_open_{row['id']}") or edit_open:
@@ -2567,16 +2607,15 @@ if "stammdaten" in tab_map:
                                         conn.execute("UPDATE bestellliste SET kategorie = ? WHERE kategorie = ?", (neu_val.strip(), row["name"]))
                                         conn.execute("UPDATE kategorien SET name = ? WHERE id = ?", (neu_val.strip(), int(row["id"])))
                                         conn.commit()
+                                        invalidate_data_cache()
                                         st.session_state[f"edit_kat_open_{row['id']}"] = False
                                         st.rerun()
                         else:
                             st.write(f"• {row['name']}")
 
-        # --- SPALTE 2: MARKEN + KATEGORIE-ZUORDNUNG ---
+        # --- SPALTE 2: MARKEN ---
         with col_m:
             st.markdown("#### 2. Marken & Zuordnung")
-            df_k_all = read_df("SELECT id, name FROM kategorien ORDER BY name", conn)
-
             if can_edit_stamm:
                 if df_k_all.empty:
                     st.caption("Lege links zuerst mindestens eine Kategorie an.")
@@ -2603,27 +2642,19 @@ if "stammdaten" in tab_map:
                                         (m_id, k_id),
                                     )
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.rerun()
 
-            df_m_show = read_df("SELECT id, name FROM marken ORDER BY name", conn)
-            with st.expander(f"📋 Marken-Liste öffnen ({len(df_m_show)})", expanded=False):
-                if df_m_show.empty:
+            with st.expander(f"📋 Marken-Liste öffnen ({len(df_m_all)})", expanded=False):
+                if df_m_all.empty:
                     st.caption("Noch keine Marken angelegt.")
                 else:
-                    for _, row in df_m_show.iterrows():
+                    for _, row in df_m_all.iterrows():
                         m_id = int(row["id"])
-                        zugeordnete_kats = [
-                            r[0]
-                            for r in conn.execute(
-                                """
-                                SELECT k.name FROM kategorien k
-                                JOIN marke_kategorien mk ON k.id = mk.kategorie_id
-                                WHERE mk.marke_id = ?
-                                ORDER BY k.name
-                            """,
-                                (m_id,),
-                            ).fetchall()
-                        ]
+                        mk_sub = df_mk_all[df_mk_all["marke_id"] == m_id] if not df_mk_all.empty else pd.DataFrame()
+                        zugeordnete_kats = sorted(
+                            [kat_id_to_name[int(kid)] for kid in mk_sub["kategorie_id"].tolist() if int(kid) in kat_id_to_name]
+                        ) if not mk_sub.empty else []
                         kat_badges = ", ".join(zugeordnete_kats) if zugeordnete_kats else "Keine Kategorie"
 
                         if can_edit_stamm:
@@ -2635,6 +2666,7 @@ if "stammdaten" in tab_map:
                                 conn.execute("UPDATE sorten SET marke_id = NULL WHERE marke_id = ?", (m_id,))
                                 conn.execute("DELETE FROM marken WHERE id = ?", (m_id,))
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.rerun()
 
                             if st.session_state.get(f"edit_mrk_open_{m_id}") or edit_open:
@@ -2659,6 +2691,7 @@ if "stammdaten" in tab_map:
                                                 (m_id, k_id),
                                             )
                                         conn.commit()
+                                        invalidate_data_cache()
                                         st.session_state[f"edit_mrk_open_{m_id}"] = False
                                         st.rerun()
                         else:
@@ -2667,29 +2700,17 @@ if "stammdaten" in tab_map:
         # --- SPALTE 3: SORTEN / TYPEN ---
         with col_s:
             st.markdown("#### 3. Sorten / Typen")
-            df_k_all = read_df("SELECT id, name FROM kategorien ORDER BY name", conn)
-
             if can_edit_stamm:
                 if df_k_all.empty:
                     st.caption("Lege links zuerst eine Kategorie an.")
                 else:
                     s_kat_name = st.selectbox("1. Kategorie für neue Sorte", df_k_all["name"].tolist(), key="stamm_sorte_kat")
                     k_id_sel = int(df_k_all[df_k_all["name"] == s_kat_name].iloc[0]["id"])
-
-                    df_m_for_kat = read_df(
-                        """
-                        SELECT m.id, m.name
-                        FROM marken m
-                        JOIN marke_kategorien mk ON m.id = mk.marke_id
-                        WHERE mk.kategorie_id = ?
-                        ORDER BY m.name
-                    """,
-                        conn,
-                        params=(k_id_sel,),
-                    )
+                    mk_for_k = df_mk_all[df_mk_all["kategorie_id"] == k_id_sel]["marke_id"].tolist() if not df_mk_all.empty else []
+                    df_m_for_kat = df_m_all[df_m_all["id"].isin(mk_for_k)] if not df_m_all.empty else pd.DataFrame()
 
                     with st.form("neue_sorte", clear_on_submit=True):
-                        s_mrk_opt = ["Keine feste Marke"] + df_m_for_kat["name"].tolist()
+                        s_mrk_opt = ["Keine feste Marke"] + (df_m_for_kat["name"].tolist() if not df_m_for_kat.empty else [])
                         s_mrk_name = st.selectbox("2. Marke (passend zur Kategorie)", s_mrk_opt)
                         s_name = st.text_input("3. Sorte / Typ*", placeholder="z.B. Swissguard, Swisshunter")
                         if st.form_submit_button("Sorte anlegen", width="stretch"):
@@ -2702,23 +2723,14 @@ if "stammdaten" in tab_map:
                                     (k_id_sel, m_id, s_name.strip()),
                                 )
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.rerun()
 
-            df_s_show = read_df(
-                """
-                SELECT s.id, s.name as sorte, k.name as kategorie, COALESCE(m.name, '') as marke
-                FROM sorten s
-                JOIN kategorien k ON s.kategorie_id = k.id
-                LEFT JOIN marken m ON s.marke_id = m.id
-                ORDER BY k.name, m.name, s.name
-            """,
-                conn,
-            )
-            with st.expander(f"📋 Sorten / Typen öffnen ({len(df_s_show)})", expanded=False):
-                if df_s_show.empty:
+            with st.expander(f"📋 Sorten / Typen öffnen ({len(df_s_all)})", expanded=False):
+                if df_s_all.empty:
                     st.caption("Noch keine Sorten/Typen angelegt.")
                 else:
-                    for _, row in df_s_show.iterrows():
+                    for _, row in df_s_all.iterrows():
                         mrk_str = f" {row['marke']}" if row["marke"] else ""
                         if can_edit_stamm:
                             c_txt, c_edit, c_del = st.columns([3, 1, 1])
@@ -2727,6 +2739,7 @@ if "stammdaten" in tab_map:
                             if c_del.button("🗑️", key=f"del_sorte_{row['id']}", help="Sorte löschen"):
                                 conn.execute("DELETE FROM sorten WHERE id = ?", (int(row["id"]),))
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.rerun()
 
                             if st.session_state.get(f"edit_sorte_open_{row['id']}") or edit_open:
@@ -2738,6 +2751,7 @@ if "stammdaten" in tab_map:
                                         conn.execute("UPDATE bestellliste SET sorte = ? WHERE sorte = ?", (neu_val.strip(), row["sorte"]))
                                         conn.execute("UPDATE sorten SET name = ? WHERE id = ?", (neu_val.strip(), int(row["id"])))
                                         conn.commit()
+                                        invalidate_data_cache()
                                         st.session_state[f"edit_sorte_open_{row['id']}"] = False
                                         st.rerun()
                         else:
@@ -2749,14 +2763,13 @@ if "stammdaten" in tab_map:
             "Lege hier fest, wie viel Kleidung pro Kategorie für **AGT**, **Nicht-AGT**, **Neu / Anwärter** und "
             "**automatisch nach 1 Jahr (ab Eintrittsdatum)** als Soll gilt."
         )
-        df_k_soll_opts = read_df("SELECT name FROM kategorien ORDER BY name", conn)
         if can_edit_stamm:
-            if df_k_soll_opts.empty:
+            if df_k_all.empty:
                 st.info("Lege oben zuerst Kategorien an, um sie als Soll-Ausstattung festzulegen.")
             else:
                 with st.form("add_soll_kat", clear_on_submit=True):
                     sc0, sc1, sc2, sc3, sc4, sc5 = st.columns([2.2, 1, 1, 1, 1.2, 1.1])
-                    soll_kat_sel = sc0.selectbox("Kategorie", df_k_soll_opts["name"].tolist())
+                    soll_kat_sel = sc0.selectbox("Kategorie", df_k_all["name"].tolist())
                     v_agt = sc1.number_input("AGT", min_value=0, max_value=20, value=1)
                     v_nagt = sc2.number_input("Nicht-AGT", min_value=0, max_value=20, value=1)
                     v_neu = sc3.number_input("Neu (<1J)", min_value=0, max_value=20, value=0)
@@ -2778,9 +2791,10 @@ if "stammdaten" in tab_map:
                             (soll_kat_sel, basis_max, int(v_agt), int(v_nagt), int(v_neu), int(v_1j)),
                         )
                         conn.commit()
+                        invalidate_data_cache()
                         st.rerun()
 
-        df_soll_list = read_df("SELECT * FROM soll_ausstattung ORDER BY kategorie_name", conn)
+        df_soll_list = query_df("SELECT * FROM soll_ausstattung ORDER BY kategorie_name")
         with st.expander(f"📋 Soll-Ausstattung öffnen ({len(df_soll_list)})", expanded=False):
             if df_soll_list.empty:
                 st.caption("Noch keine Soll-Kategorien festgelegt.")
@@ -2812,11 +2826,13 @@ if "stammdaten" in tab_map:
                                     (m_max, int(n_agt), int(n_nagt), int(n_neu), int(n_1j), k_nm),
                                 )
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.rerun()
                             rc6.write("")
                             if rc6.form_submit_button("🗑️", help="Entfernen"):
                                 conn.execute("DELETE FROM soll_ausstattung WHERE kategorie_name = ?", (k_nm,))
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.rerun()
                     else:
                         st.write(
@@ -2845,6 +2861,7 @@ if "stammdaten" in tab_map:
                     ]:
                         conn.execute(f"DELETE FROM {tbl}")
                     conn.commit()
+                    invalidate_data_cache()
                     st.success("Alles gelöscht! Du startest jetzt komplett bei Null.")
                     st.rerun()
 
@@ -2852,7 +2869,7 @@ if "stammdaten" in tab_map:
 
 
 # ==========================================
-# TAB 5: BESTELLLISTE + WF-TABELLEN MIT DATUM + AUTO-VERSCHIEBEN BEIM DRUCK + KAMERADEN-HINWEISE
+# TAB 5: BESTELLLISTE + WF-TABELLEN + AUTO-VERSCHIEBEN BEIM DRUCK
 # ==========================================
 if "bestellliste" in tab_map:
     with tab_map["bestellliste"]:
@@ -2860,8 +2877,7 @@ if "bestellliste" in tab_map:
         st.subheader("🛒 Bestellliste & Wehrführer-Übergabe")
         conn = get_conn()
 
-        # Angekommene Kameraden-Sachen deutlich oben hervorheben, bis ausgegeben
-        df_da_banner = read_df(
+        df_da_banner = query_df(
             """
             SELECT h.id, h.kamerad_id, h.kamerad_name, h.artikel_bezeichnung, h.hinweis, h.abgeholt_am,
                    b.kategorie, b.marke, b.sorte, b.groesse
@@ -2869,8 +2885,7 @@ if "bestellliste" in tab_map:
             JOIN bestellliste b ON h.bestell_id = b.id
             WHERE COALESCE(h.abgeholt, 0) = 1
             ORDER BY h.id DESC
-        """,
-            conn,
+        """
         )
         if not df_da_banner.empty:
             with st.container(border=True):
@@ -2889,14 +2904,11 @@ if "bestellliste" in tab_map:
 
         if can_edit_best:
             with st.expander("➕ Position manuell zur Bestellliste hinzufügen / für Kamerad vormerken"):
-                df_k_opts = read_df("SELECT name FROM kategorien ORDER BY name", conn)
-                df_m_opts = read_df("SELECT name FROM marken ORDER BY name", conn)
-                df_s_opts = read_df("SELECT DISTINCT name FROM sorten ORDER BY name", conn)
-                df_l_opts = read_df(
-                    "SELECT kategorie, marke, sorte, groesse FROM lager ORDER BY kategorie, sorte, groesse",
-                    conn,
-                )
-                df_kam_best_opts = read_df("SELECT id, name, spindnummer FROM kameraden ORDER BY name", conn)
+                df_k_opts = query_df("SELECT name FROM kategorien ORDER BY name")
+                df_m_opts = query_df("SELECT name FROM marken ORDER BY name")
+                df_s_opts = query_df("SELECT DISTINCT name FROM sorten ORDER BY name")
+                df_l_opts = query_df("SELECT kategorie, marke, sorte, groesse FROM lager ORDER BY kategorie, sorte, groesse")
+                df_kam_best_opts = query_df("SELECT id, name, spindnummer FROM kameraden ORDER BY name")
                 kam_best_map = {"– Kein bestimmter Kamerad –": (None, "")}
                 for _, kbr in df_kam_best_opts.iterrows():
                     sp_b = f" (Spind {kbr['spindnummer']})" if kbr.get("spindnummer") else ""
@@ -2987,10 +2999,11 @@ if "bestellliste" in tab_map:
                                 )
                             aktualisiere_bestell_summen(conn, b_id)
                             conn.commit()
+                            invalidate_data_cache()
                             st.success(f"{add_cnt}x {s_val} (Gr. {gr_val}) zur Bestellliste hinzugefügt!")
                             st.rerun()
 
-        df_best = read_df("SELECT * FROM bestellliste ORDER BY kategorie, sorte, groesse", conn)
+        df_best = query_df("SELECT * FROM bestellliste ORDER BY kategorie, sorte, groesse")
         df_offen = df_best[df_best["wf_status"].fillna("offen") == "offen"].copy() if not df_best.empty else pd.DataFrame()
         df_an_wf = df_best[df_best["wf_status"].fillna("offen") == "an_wf"].copy() if not df_best.empty else pd.DataFrame()
 
@@ -3029,7 +3042,7 @@ if "bestellliste" in tab_map:
                     if can_edit_best:
                         wf_d1, wf_d2 = st.columns([1.4, 2.6])
                         wf_datum_pick = wf_d1.date_input("Übergabedatum an WF", value=date.today(), key="manual_wf_date")
-                        if wf_d2.button("➡️ Ausgewählte/offene Liste mit Datum an Wehrführer übergeben", type="primary"):
+                        if wf_d2.button("➡️ Offene Liste mit Datum an Wehrführer übergeben", type="primary"):
                             moved = verschiebe_bestellungen_an_wf(
                                 conn,
                                 current_user["anzeigename"],
@@ -3063,6 +3076,7 @@ if "bestellliste" in tab_map:
                         if st.button("↩️ Positionen zurück in 'Noch nicht an Wehrführer gegeben' holen"):
                             conn.execute("UPDATE bestellliste SET wf_status = 'offen' WHERE wf_status = 'an_wf'")
                             conn.commit()
+                            invalidate_data_cache()
                             st.rerun()
 
             if can_edit_best:
@@ -3077,9 +3091,8 @@ if "bestellliste" in tab_map:
                 sel_b_id = int(sel_pos_row["id"])
                 max_stk = max(1, int(sel_pos_row["menge"]))
 
-                df_hinweise = read_df(
+                df_hinweise = query_df(
                     "SELECT id, anzahl, hinweis, kamerad_name, abgeholt FROM bestell_hinweise WHERE bestell_id = ? ORDER BY id",
-                    conn,
                     params=(sel_b_id,),
                 )
                 if not df_hinweise.empty:
@@ -3095,6 +3108,7 @@ if "bestellliste" in tab_map:
                                 )
                                 aktualisiere_bestell_summen(conn, sel_b_id)
                                 conn.commit()
+                                invalidate_data_cache()
                                 st.rerun()
                         else:
                             hc2.caption("Eingetroffen")
@@ -3102,9 +3116,10 @@ if "bestellliste" in tab_map:
                             conn.execute("DELETE FROM bestell_hinweise WHERE id = ?", (int(h_r["id"]),))
                             aktualisiere_bestell_summen(conn, sel_b_id)
                             conn.commit()
+                            invalidate_data_cache()
                             st.rerun()
 
-                df_kam_hw = read_df("SELECT id, name FROM kameraden ORDER BY name", conn)
+                df_kam_hw = query_df("SELECT id, name FROM kameraden ORDER BY name")
                 kam_hw_opts = ["– Kein Kamerad –"] + df_kam_hw["name"].tolist()
                 mrk_hw_p = f"{sel_pos_row['marke']} " if sel_pos_row.get("marke") and sel_pos_row["marke"] != "-" else ""
                 default_art_bez = f"{mrk_hw_p}{sel_pos_row['sorte']} (Gr. {sel_pos_row['groesse']})"
@@ -3133,6 +3148,7 @@ if "bestellliste" in tab_map:
                             )
                             aktualisiere_bestell_summen(conn, sel_b_id)
                             conn.commit()
+                            invalidate_data_cache()
                             st.rerun()
                         else:
                             st.error("Bitte einen Hinweis eingeben.")
@@ -3243,6 +3259,7 @@ if "bestellliste" in tab_map:
                                 aktualisiere_bestell_summen(conn, b_id)
 
                         conn.commit()
+                        invalidate_data_cache()
                         if gebuchte_zeilen > 0:
                             st.success("Gelieferte Mengen ins Lager übernommen! Eingetroffene Kameraden-Sachen sind jetzt hervorgehoben.")
                             st.rerun()
@@ -3253,6 +3270,7 @@ if "bestellliste" in tab_map:
                     conn.execute("DELETE FROM bestell_hinweise")
                     conn.execute("DELETE FROM bestellliste")
                     conn.commit()
+                    invalidate_data_cache()
                     st.rerun()
             else:
                 st.caption("🔒 Lesemodus – Du kannst die Bestellliste ansehen und drucken, aber nichts ändern.")
@@ -3272,7 +3290,7 @@ if "admin" in tab_map:
         )
         conn = get_conn()
 
-        df_kam_opts = read_df("SELECT id, name, spindnummer FROM kameraden ORDER BY spindnummer, name", conn)
+        df_kam_opts = query_df("SELECT id, name, spindnummer FROM kameraden ORDER BY spindnummer, name")
         spind_option_labels = {}
         for _, kr in df_kam_opts.iterrows():
             sp_nr = str(kr["spindnummer"] or "").strip()
@@ -3378,12 +3396,13 @@ if "admin" in tab_map:
                                 ),
                             )
                             conn.commit()
+                            invalidate_data_cache()
                             st.success(f"Benutzer '{new_anzeige.strip()}' angelegt (muss beim ersten Login ein eigenes Passwort vergeben).")
                             st.rerun()
 
         st.divider()
         st.markdown("#### Bestehende Benutzer, Profile & Spind-Zuordnungen")
-        df_users = read_df("SELECT * FROM benutzer ORDER BY id", conn)
+        df_users = query_df("SELECT * FROM benutzer ORDER BY id", ttl_cache=False)
 
         for _, u_row in df_users.iterrows():
             u_id = int(u_row["id"])
@@ -3496,6 +3515,7 @@ if "admin" in tab_map:
                                 ),
                             )
                             conn.commit()
+                            invalidate_data_cache()
                             st.success("Profil & Rechte gespeichert!")
                             st.rerun()
 
@@ -3512,6 +3532,7 @@ if "admin" in tab_map:
                             (pw_h, salt_h, u_id),
                         )
                         conn.commit()
+                        invalidate_data_cache()
                         st.success(
                             f"Passwort für '{u_row['anzeigename']}' auf '{RESET_START_PW}' zurückgesetzt. "
                             "Der Benutzer muss beim nächsten Login ein eigenes Passwort vergeben."
@@ -3521,6 +3542,7 @@ if "admin" in tab_map:
                     if b_del is not None and b_del.form_submit_button("🗑️ Konto löschen", width="stretch"):
                         conn.execute("DELETE FROM benutzer WHERE id = ?", (u_id,))
                         conn.commit()
+                        invalidate_data_cache()
                         st.rerun()
 
         conn.close()
