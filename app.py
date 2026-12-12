@@ -379,29 +379,6 @@ def save_workspace_to_remote():
 
     st.session_state["dirty_actions"] = []
 
-        if is_postgres():
-            for tbl in WORKSPACE_TABLES:
-                if tbl in ("marke_kategorien", "soll_ausstattung"):
-                    continue
-                remote_conn.execute(
-                    f"""
-                    SELECT setval(
-                        pg_get_serial_sequence('{tbl}', 'id'),
-                        COALESCE((SELECT MAX(id) FROM {tbl}), 1),
-                        (SELECT COUNT(*) > 0 FROM {tbl})
-                    )
-                """
-                )
-
-        remote_conn.commit()
-    except Exception:
-        remote_conn.rollback()
-        raise
-    finally:
-        remote_conn.close()
-
-    st.session_state["dirty_actions"] = []
-
 
 def read_df(sql: str, conn=None, params=None) -> pd.DataFrame:
     target_conn = conn if conn is not None else get_workspace_conn()
@@ -1864,7 +1841,7 @@ if st.session_state.get("show_mein_konto", False):
                     elif len(neu_pw1_in) < 6:
                         st.error("Das neue Passwort muss mindestens 6 Zeichen lang sein.")
                     elif neu_pw1_in != neu_pw2_in:
-                        st.error("Die beiden neuen Passwörter stimmen nicht überein.")
+                        st.error("Die beiden Passwörter stimmen nicht überein.")
                     else:
                         pw_h, salt_h = hash_password(neu_pw1_in)
                         conn = get_remote_conn()
